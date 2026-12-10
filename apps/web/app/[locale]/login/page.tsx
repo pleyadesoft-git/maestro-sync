@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, useRef, useCallback } from 'react'
 import Link from 'next/link'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { useTranslations } from 'next-intl'
@@ -37,6 +37,13 @@ import LanguageSwitcher from '../../components/LanguageSwitcher'
 type AuthMode = 'login' | 'register' | 'confirm_pending'
 type SelectedTier = 'free' | 'solo' | 'band' | 'orchestra'
 
+function getCourtesyTierBaseName(planCode: string, fallbackPlanName: string): string {
+  if (planCode.startsWith('orchestra')) return 'Orchestra'
+  if (planCode.startsWith('band')) return 'Band'
+  if (planCode.startsWith('solo')) return 'Solo'
+  return fallbackPlanName.replace(/\s*\([^)]*\)\s*/g, '').trim() || fallbackPlanName
+}
+
 export default function LoginPage({ params }: { params: Promise<{ locale: string }> }) {
   const { locale } = React.use(params)
   const tCommon = useTranslations('common')
@@ -70,6 +77,7 @@ export default function LoginPage({ params }: { params: Promise<{ locale: string
   }
 
   const modeParam = searchParams.get('mode')
+  const codeParam = (searchParams.get('code') || '').trim().toUpperCase()
   const nextParam = searchParams.get('next')
   const reasonParam = searchParams.get('reason')
   const errorParam = searchParams.get('error')
@@ -80,7 +88,9 @@ export default function LoginPage({ params }: { params: Promise<{ locale: string
       ? nextParam
       : `/${locale}/library`
 
-  const [mode, setMode] = useState<AuthMode>(modeParam === 'register' ? 'register' : 'login')
+  const [mode, setMode] = useState<AuthMode>(
+    modeParam === 'register' || Boolean(codeParam) ? 'register' : 'login'
+  )
   const [registerMethod, setRegisterMethod] = useState<'passkey' | 'password'>('passkey')
   const [fullName, setFullName] = useState('')
   const [email, setEmail] = useState('')
@@ -89,7 +99,7 @@ export default function LoginPage({ params }: { params: Promise<{ locale: string
   // Estado de selección de Tier y Código de Cortesía durante el registro
   const [selectedTier, setSelectedTier] = useState<SelectedTier>('free')
   const [billingInterval, setBillingInterval] = useState<'month' | 'year'>('month')
-  const [courtesyCode, setCourtesyCode] = useState('')
+  const [courtesyCode, setCourtesyCode] = useState(codeParam)
   const [courtesyChecking, setCourtesyChecking] = useState(false)
   const [validatedCourtesy, setValidatedCourtesy] = useState<{
     code: string
@@ -98,6 +108,7 @@ export default function LoginPage({ params }: { params: Promise<{ locale: string
     durationDays: number
   } | null>(null)
   const [courtesyError, setCourtesyError] = useState<string | null>(null)
+  const autoValidatedCodeRef = useRef<string | null>(null)
 
   const initialError =
     errorParam === 'token_expired'
@@ -127,46 +138,60 @@ export default function LoginPage({ params }: { params: Promise<{ locale: string
     return () => clearTimeout(timer)
   }, [resendCooldown])
 
-  // Validar código de cortesía contra el backend
-  const handleValidateCourtesyCode = async () => {
-    const trimmed = courtesyCode.trim().toUpperCase()
-    if (!trimmed) {
-      setCourtesyError(t('courtesyRequired'))
-      setValidatedCourtesy(null)
-      return false
-    }
-
-    setCourtesyChecking(true)
-    setCourtesyError(null)
-    try {
-      const res = await fetch('/api/courtesy/validate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code: trimmed }),
-      })
-      const json = await res.json()
-      if (!res.ok || !json.ok) {
+  // Validar código de cortesía contra el backend (soporta código explícito desde URL o desde el input)
+  const handleValidateCourtesyCode = useCallback(
+    async (codeOverride?: string) => {
+      const trimmed = (codeOverride ?? courtesyCode).trim().toUpperCase()
+      if (!trimmed) {
+        setCourtesyError(t('courtesyRequired'))
         setValidatedCourtesy(null)
-        setCourtesyError(json.error || t('courtesyInvalid'))
         return false
       }
-      setValidatedCourtesy({
-        code: json.code,
-        planCode: json.planCode,
-        planName: json.planName,
-        durationDays: json.durationDays,
-      })
-      if (json.planCode.startsWith('orchestra')) setSelectedTier('orchestra')
-      else if (json.planCode.startsWith('band')) setSelectedTier('band')
-      else setSelectedTier('solo')
-      return true
-    } catch (err: any) {
-      setCourtesyError(err?.message || t('courtesyCheckError'))
-      return false
-    } finally {
-      setCourtesyChecking(false)
-    }
-  }
+
+      setCourtesyChecking(true)
+      setCourtesyError(null)
+      try {
+        const res = await fetch('/api/courtesy/validate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code: trimmed }),
+        })
+        const json = await res.json()
+        if (!res.ok || !json.ok) {
+          setValidatedCourtesy(null)
+          setCourtesyError(json.error || t('courtesyInvalid'))
+          return false
+        }
+        const resolvedDays = Number(json.durationDays) || 7
+        setValidatedCourtesy({
+          code: json.code,
+          planCode: json.planCode,
+          planName: json.planName,
+          durationDays: resolvedDays,
+        })
+        if (json.planCode.startsWith('orchestra')) setSelectedTier('orchestra')
+        else if (json.planCode.startsWith('band')) setSelectedTier('band')
+        else setSelectedTier('solo')
+        return true
+      } catch (err: any) {
+        setCourtesyError(err?.message || t('courtesyCheckError'))
+        return false
+      } finally {
+        setCourtesyChecking(false)
+      }
+    },
+    [courtesyCode, t]
+  )
+
+  // Auto-aplicación y validación única de código de invitación desde la URL (?code=...)
+  useEffect(() => {
+    if (!codeParam) return
+    if (autoValidatedCodeRef.current === codeParam) return
+    autoValidatedCodeRef.current = codeParam
+    setMode('register')
+    setCourtesyCode(codeParam)
+    void handleValidateCourtesyCode(codeParam)
+  }, [codeParam, handleValidateCourtesyCode])
 
   // Canjear código de cortesía usando el token de sesión autenticado
   const redeemCourtesyForUser = async (token: string | null, overrideCode?: string) => {
@@ -677,7 +702,18 @@ export default function LoginPage({ params }: { params: Promise<{ locale: string
                 <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3.5 text-xs text-emerald-300 flex items-center gap-2 text-left">
                   <Gift className="w-4 h-4 text-emerald-400 shrink-0" />
                   <span>
-                    {t('confirmCourtesyMsg', { code: validatedCourtesy.code, planName: validatedCourtesy.planName })}
+                    {t('confirmCourtesyMsg', {
+                      code: validatedCourtesy.code,
+                      planName: `${getCourtesyTierBaseName(validatedCourtesy.planCode, validatedCourtesy.planName)} (${validatedCourtesy.durationDays} ${
+                        locale === 'en'
+                          ? validatedCourtesy.durationDays === 1
+                            ? 'day'
+                            : 'days'
+                          : validatedCourtesy.durationDays === 1
+                            ? 'día'
+                            : 'días'
+                      })`,
+                    })}
                   </span>
                 </div>
               )}
@@ -745,13 +781,83 @@ export default function LoginPage({ params }: { params: Promise<{ locale: string
           </Card>
         ) : (
           /* ================= VISTA: LOGIN O REGISTRO CON TIERS ================= */
-          <div
-            className={
-              mode === 'register'
-                ? 'grid grid-cols-1 lg:grid-cols-12 gap-6 items-start'
-                : 'block'
-            }
-          >
+          <div className="space-y-5">
+            {/* Banner Destacado de Invitación Especial (auto-aplicada por URL o código validado) */}
+            {mode === 'register' && validatedCourtesy && (
+              <div
+                role="status"
+                className="rounded-2xl border border-emerald-500/40 bg-gradient-to-r from-emerald-950/70 via-slate-900/95 to-amber-950/40 p-4 sm:px-5 shadow-xl shadow-emerald-950/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+              >
+                <div className="flex items-start gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-emerald-500/15 border border-emerald-500/35 flex items-center justify-center text-emerald-400 shrink-0">
+                    <Gift className="w-5 h-5" />
+                  </div>
+                  <div className="space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-emerald-500/20 text-emerald-300 border border-emerald-500/35">
+                        <Sparkles className="w-3 h-3" />
+                        {locale === 'en' ? 'Special Invitation' : 'Invitación Especial'}
+                      </span>
+                      <code className="font-mono text-xs font-bold text-amber-300 bg-amber-500/10 px-2 py-0.5 rounded-md border border-amber-500/30">
+                        {validatedCourtesy.code}
+                      </code>
+                    </div>
+                    <p className="text-sm sm:text-base font-bold text-slate-100">
+                      {locale === 'en'
+                        ? `Special invitation applied: ${getCourtesyTierBaseName(validatedCourtesy.planCode, validatedCourtesy.planName)} plan free for ${validatedCourtesy.durationDays} ${validatedCourtesy.durationDays === 1 ? 'day' : 'days'}`
+                        : `Invitación especial aplicada: plan ${getCourtesyTierBaseName(validatedCourtesy.planCode, validatedCourtesy.planName)} gratis por ${validatedCourtesy.durationDays} ${validatedCourtesy.durationDays === 1 ? 'día' : 'días'}`}
+                    </p>
+                    <p className="text-xs text-slate-300">
+                      {locale === 'en'
+                        ? 'Complete your registration below to activate your complimentary access immediately — no credit card required.'
+                        : 'Completa tu registro para activar tu acceso sin costo de inmediato y sin tarjeta de crédito.'}
+                    </p>
+                  </div>
+                </div>
+                <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-xs font-bold text-emerald-300 self-start sm:self-center shrink-0">
+                  <CheckCircle2 className="w-4 h-4" />
+                  {locale === 'en'
+                    ? `${validatedCourtesy.durationDays} days free`
+                    : `${validatedCourtesy.durationDays} días gratis`}
+                </span>
+              </div>
+            )}
+
+            {mode === 'register' && codeParam && courtesyChecking && !validatedCourtesy && (
+              <div
+                role="status"
+                className="rounded-2xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200 flex items-center gap-2.5"
+              >
+                <Loader2 className="w-4 h-4 text-amber-400 animate-spin shrink-0" />
+                <span>
+                  {locale === 'en'
+                    ? `Verifying invitation code ${codeParam}…`
+                    : `Verificando código de invitación ${codeParam}…`}
+                </span>
+              </div>
+            )}
+
+            {mode === 'register' && codeParam && courtesyError && !validatedCourtesy && !courtesyChecking && (
+              <div
+                role="alert"
+                className="rounded-2xl border border-rose-500/35 bg-rose-500/10 px-4 py-3 text-xs text-rose-200 flex items-start gap-2.5"
+              >
+                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                <span>
+                  {locale === 'en'
+                    ? `Invitation code ${codeParam} could not be applied: ${courtesyError}`
+                    : `No se pudo aplicar el código de invitación ${codeParam}: ${courtesyError}`}
+                </span>
+              </div>
+            )}
+
+            <div
+              className={
+                mode === 'register'
+                  ? 'grid grid-cols-1 lg:grid-cols-12 gap-6 items-start'
+                  : 'block'
+              }
+            >
             {/* COLUMNA DE TIERS Y CORTESÍA (Visible en Modo Registro) */}
             {mode === 'register' && (
               <Card className="lg:col-span-7 border-amber-500/20 bg-slate-900/90 space-y-5">
@@ -851,7 +957,9 @@ export default function LoginPage({ params }: { params: Promise<{ locale: string
                               </span>
                               <span className="text-[11px] text-slate-400">
                                 {validatedCourtesy && isSelected && tier.id !== 'free'
-                                  ? t('courtesyPeriod')
+                                  ? locale === 'en'
+                                    ? `${validatedCourtesy.durationDays}-Day Courtesy`
+                                    : `Cortesía de ${validatedCourtesy.durationDays} ${validatedCourtesy.durationDays === 1 ? 'día' : 'días'}`
                                   : tier.period}
                               </span>
                             </div>
@@ -939,7 +1047,10 @@ export default function LoginPage({ params }: { params: Promise<{ locale: string
                       <span>
                         {t('validCourtesyMsg', {
                           code: validatedCourtesy.code,
-                          planName: validatedCourtesy.planName,
+                          planName: getCourtesyTierBaseName(
+                            validatedCourtesy.planCode,
+                            validatedCourtesy.planName
+                          ),
                           days: validatedCourtesy.durationDays,
                         })}
                       </span>
@@ -1128,7 +1239,9 @@ export default function LoginPage({ params }: { params: Promise<{ locale: string
                       {loading
                         ? t('activatingBiometrics')
                         : validatedCourtesy
-                          ? t('createWithPlan', { planName: validatedCourtesy.planName })
+                          ? t('createWithPlan', {
+                              planName: `${getCourtesyTierBaseName(validatedCourtesy.planCode, validatedCourtesy.planName)} (${validatedCourtesy.durationDays}d)`,
+                            })
                           : t('createWithPasskey')}
                     </span>
                   </Button>
@@ -1191,7 +1304,9 @@ export default function LoginPage({ params }: { params: Promise<{ locale: string
                       : mode === 'login'
                         ? t('enterApp')
                         : validatedCourtesy
-                          ? t('createWithPlan', { planName: validatedCourtesy.planName })
+                          ? t('createWithPlan', {
+                              planName: `${getCourtesyTierBaseName(validatedCourtesy.planCode, validatedCourtesy.planName)} (${validatedCourtesy.durationDays}d)`,
+                            })
                           : t('createWithPassword')}
                   </Button>
                 </form>
@@ -1231,6 +1346,7 @@ export default function LoginPage({ params }: { params: Promise<{ locale: string
                 )}
               </div>
             </Card>
+          </div>
           </div>
         )}
       </div>

@@ -2,6 +2,19 @@ import { create } from 'zustand'
 
 export type PlaybackStatus = 'waiting' | 'playing' | 'paused' | 'stopped' | 'ended'
 
+export interface RehearsalMark {
+  id: string
+  label: string
+  measure: number
+}
+
+function sortRehearsalMarks(marks: RehearsalMark[]): RehearsalMark[] {
+  return [...marks].sort((a, b) => {
+    if (a.measure !== b.measure) return a.measure - b.measure
+    return a.label.localeCompare(b.label)
+  })
+}
+
 /**
  * Convierte una indicación de compás (ej. "4/4", "3/4", "2/4", "6/8") en pulsos equivalentes
  * de negra para el cálculo milimétrico de compases por minuto sin drift acumulado.
@@ -28,16 +41,24 @@ interface PlaybackState {
   playbackStartedAt: string | null
   timeSignature: string
   timeSignatureBeats: number
+  isHoldingFermata: boolean
+  rehearsalMarks: RehearsalMark[]
   setPlayback: (data: {
     status: PlaybackStatus
     tempoBpm: number
     currentMeasure: number
     playbackStartedAt: string | null
+    fermataHold?: boolean
   }) => void
   setTimeSignature: (timeSignature: string) => void
   setTempo: (tempoBpm: number) => void
   setMeasure: (measure: number) => void
   setStatus: (status: PlaybackStatus) => void
+  setHoldingFermata: (isHoldingFermata: boolean) => void
+  setRehearsalMarks: (marks: RehearsalMark[]) => void
+  addRehearsalMark: (mark: RehearsalMark) => void
+  removeRehearsalMark: (id: string) => void
+  resetRehearsalMarks: () => void
 }
 
 export const usePlaybackStore = create<PlaybackState>((set) => ({
@@ -47,12 +68,15 @@ export const usePlaybackStore = create<PlaybackState>((set) => ({
   playbackStartedAt: null,
   timeSignature: '4/4',
   timeSignatureBeats: 4,
+  isHoldingFermata: false,
+  rehearsalMarks: [],
   setPlayback: (data) =>
     set({
       status: data.status,
       tempoBpm: data.tempoBpm,
       currentMeasure: data.currentMeasure,
       playbackStartedAt: data.playbackStartedAt,
+      isHoldingFermata: Boolean(data.fermataHold),
     }),
   setTimeSignature: (timeSignature) =>
     set({
@@ -62,4 +86,18 @@ export const usePlaybackStore = create<PlaybackState>((set) => ({
   setTempo: (tempoBpm) => set({ tempoBpm }),
   setMeasure: (currentMeasure) => set({ currentMeasure }),
   setStatus: (status) => set({ status }),
+  setHoldingFermata: (isHoldingFermata) => set({ isHoldingFermata }),
+  setRehearsalMarks: (marks) => set({ rehearsalMarks: sortRehearsalMarks(marks) }),
+  addRehearsalMark: (mark) =>
+    set((state) => ({
+      rehearsalMarks: sortRehearsalMarks([
+        ...state.rehearsalMarks.filter((m) => m.measure !== mark.measure),
+        mark,
+      ]),
+    })),
+  removeRehearsalMark: (id) =>
+    set((state) => ({
+      rehearsalMarks: state.rehearsalMarks.filter((m) => m.id !== id),
+    })),
+  resetRehearsalMarks: () => set({ rehearsalMarks: [] }),
 }))

@@ -183,6 +183,20 @@ function formatPlanFriendlyName(code: string, rawName: string | null | undefined
   }
 }
 
+function formatCourtesyPlanName(planCode: CourtesyPlanCode, durationDays: number): string {
+  const days = Number(durationDays) || 7
+  switch (planCode) {
+    case 'solo_monthly':
+      return `Solo (Cortesía ${days} días)`
+    case 'band_monthly':
+      return `Band (Cortesía ${days} días)`
+    case 'orchestra_monthly':
+      return `Orchestra (Cortesía ${days} días)`
+    default:
+      return `Cortesía ${days} días`
+  }
+}
+
 export async function getAdminOverview(accessToken: string): Promise<AdminOverview> {
   await requireAdmin(accessToken)
 
@@ -356,6 +370,19 @@ export async function getAdminOverview(accessToken: string): Promise<AdminOvervi
     return true
   })
 
+  // Cargar códigos de cortesía primero para reflejar durationDays reales tanto en usuarios como en el historial
+  let rawCourtesyCodes: CourtesyCodeRecord[] = []
+  try {
+    rawCourtesyCodes = await listCourtesyCodes()
+  } catch (err) {
+    console.error('Error listando códigos de cortesía en admin:', err)
+  }
+
+  const courtesyDurationByCode = new Map<string, number>()
+  for (const c of rawCourtesyCodes) {
+    courtesyDurationByCode.set(c.code.toUpperCase(), c.durationDays || 7)
+  }
+
   const nowMs = Date.now()
 
   const users: DashboardUser[] = clientProfiles.map((p) => {
@@ -392,7 +419,11 @@ export async function getAdminOverview(accessToken: string): Promise<AdminOvervi
     if (sub && sub.plans) {
       planCode = sub.plans.code
       const baseFriendlyName = formatPlanFriendlyName(sub.plans.code, sub.plans.name)
-      planName = isCourtesy ? `${baseFriendlyName.split(' (')[0]} (Cortesía 7 Días)` : baseFriendlyName
+      const courtesyCodeKey = sub.stripe_subscription_id?.replace(/^courtesy_/i, '').toUpperCase()
+      const courtesyDays = (courtesyCodeKey && courtesyDurationByCode.get(courtesyCodeKey)) || 7
+      planName = isCourtesy
+        ? `${baseFriendlyName.split(' (')[0]} (Cortesía ${courtesyDays} días)`
+        : baseFriendlyName
       paymentStatus = sub.status
       if (sub.current_period_end && Date.parse(sub.current_period_end) < nowMs && sub.status === 'active' && isCourtesy) {
         paymentStatus = 'expired'
@@ -432,19 +463,14 @@ export async function getAdminOverview(accessToken: string): Promise<AdminOvervi
     }
   })
 
-  // Cargar códigos de cortesía y enriquecer con el usuario que lo canjeó
-  let rawCourtesyCodes: CourtesyCodeRecord[] = []
-  try {
-    rawCourtesyCodes = await listCourtesyCodes()
-  } catch (err) {
-    console.error('Error listando códigos de cortesía en admin:', err)
-  }
-
   const courtesyCodes: CourtesyCodeRecord[] = rawCourtesyCodes.map((c) => {
     const redeemerAuth = c.redeemedBy ? authUsersById.get(c.redeemedBy) : undefined
     const redeemerProfile = c.redeemedBy ? profilesById.get(c.redeemedBy) : undefined
+    const durationDays = c.durationDays || 7
     return {
       ...c,
+      durationDays,
+      planName: formatCourtesyPlanName(c.planCode, durationDays),
       redeemedByEmail: redeemerAuth?.email ?? null,
       redeemedByName: redeemerProfile?.full_name ?? redeemerAuth?.user_metadata?.full_name ?? null,
     }
@@ -518,12 +544,65 @@ export async function generateCourtesyCodeAction(
   if (!['solo_monthly', 'band_monthly', 'orchestra_monthly'].includes(planCode)) {
     throw new Error('Tier de cortesía inválido.')
   }
-  return await createCourtesyCode({
+  const created = await createCourtesyCode({
     planCode,
     note,
     createdBy: adminId,
     durationDays: 7,
   })
+  return {
+    ...created,
+    planName: formatCourtesyPlanName(created.planCode, created.durationDays || 7),
+  }
+}
+
+export async function generateCourtesyBatchAction(
+  accessToken: string,
+  planCode: CourtesyPlanCode,
+  quantity: number,
+  campaignName?: string,
+  note?: string
+): Promise<{ created: CourtesyCodeRecord[] }> {
+  const { adminId } = await requireAdmin(accessToken)
+  if (!['solo_monthly', 'band_monthly', 'orchestra_monthly'].includes(planCode)) {
+    throw new Error('Tier de cortesía inválido.')
+  }
+
+  const parsedQty = Number.isFinite(Number(quantity)) ? Math.floor(Number(quantity)) : 1
+  const safeQuantity = Math.min(50, Math.max(1, parsedQty))
+
+  const cleanCampaign = campaignName?.trim() || ''
+  const cleanNote = note?.trim() || ''
+  const formattedNote = cleanCampaign
+    ? cleanNote
+      ? `[Campaña: ${cleanCampaign}] ${cleanNote}`
+      : `[Campaña: ${cleanCampaign}]`
+    : cleanNote || undefined
+
+  const created: CourtesyCodeRecord[] = []
+  const chunkSize = 5
+
+  for (let i = 0; i < safeQuantity; i += chunkSize) {
+    const count = Math.min(chunkSize, safeQuantity - i)
+    const batch = await Promise.all(
+      Array.from({ length: count }, () =>
+        createCourtesyCode({
+          planCode,
+          note: formattedNote,
+          createdBy: adminId,
+          durationDays: 7,
+        })
+      )
+    )
+    for (const item of batch) {
+      created.push({
+        ...item,
+        planName: formatCourtesyPlanName(item.planCode, item.durationDays || 7),
+      })
+    }
+  }
+
+  return { created }
 }
 
 export async function revokeCourtesyCodeAction(

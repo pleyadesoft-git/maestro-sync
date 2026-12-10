@@ -23,6 +23,10 @@ import {
   ChevronRight,
   Layers,
   Music,
+  ShieldCheck,
+  AlertTriangle,
+  FileCode2,
+  Wand2,
 } from 'lucide-react'
 
 const KEY_SIGNATURES = [
@@ -128,9 +132,68 @@ export default function UploadPage({ params }: { params: Promise<{ locale: strin
 
   const [isSaving, setIsSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
+  const [titleError, setTitleError] = useState<string | null>(null)
+  const [uniformMeasuresInput, setUniformMeasuresInput] = useState('4')
+  const [uniformMeasuresError, setUniformMeasuresError] = useState<string | null>(null)
+  const [uniformAppliedNotice, setUniformAppliedNotice] = useState<string | null>(null)
   const [currentUser, setCurrentUser] = useState<any | null>(null)
   const [authChecked, setAuthChecked] = useState(false)
   const fileRef = useRef<File | null>(null)
+
+  const isEn = locale === 'en'
+  const uploadUxCopy = {
+    musicXmlBadge: isEn
+      ? 'Recommended — Automatic sync without manual markup'
+      : 'Recomendado — Sincronización automática sin marcar a mano',
+    musicXmlFormats: isEn
+      ? 'MusicXML (.musicxml, .xml, .mxl) • Instant multi-instrument staves, measures & OSMD cursor'
+      : 'MusicXML (.musicxml, .xml, .mxl) • Pentagramas, compases y cursor OSMD automáticos',
+    otherFormatsHint: isEn
+      ? 'Also supports multi-page PDF and JPG/PNG scans with visual markup assistant.'
+      : 'También admite PDF multipágina y escaneos JPG/PNG con asistente visual.',
+    confidenceTitle: isEn ? 'Automatic Detection Confidence' : 'Confianza de la detección automática',
+    confidenceHigh: isEn ? 'High' : 'Alta',
+    confidenceMedium: isEn ? 'Medium' : 'Media',
+    confidenceReview: isEn ? 'Review recommended' : 'Revisión recomendada',
+    confidenceHighDesc: isEn
+      ? 'Staves, instrumentation, and measure structure were detected with high precision.'
+      : 'Pentagramas, instrumentación y compases detectados con alta precisión.',
+    confidenceMediumDesc: isEn
+      ? 'Most systems were detected automatically. A quick check in Step 2 is suggested.'
+      : 'La mayoría de sistemas se detectaron automáticamente. Se sugiere una revisión rápida en el Paso 2.',
+    confidenceReviewDesc: isEn
+      ? 'Low visual clarity or dense layout. Verify measure counts and alignment in Step 2.'
+      : 'Baja nitidez o maquetación compleja. Verifica los compases y la alineación en el Paso 2.',
+    metaLabel: isEn ? 'Metadata' : 'Metadatos',
+    layoutLabel: isEn ? 'Layout' : 'Maquetación',
+    uniformTitle: isEn ? 'Autofill uniform measures' : 'Autocompletar compases uniformes',
+    uniformInputLabel: isEn ? 'Measures / system' : 'Compases / sistema',
+    uniformApplyBtn: isEn ? 'Apply to page' : 'Aplicar a la página',
+    uniformInvalidErr: isEn
+      ? 'Enter a whole number between 1 and 64.'
+      : 'Introduce un número entero entre 1 y 64.',
+    uniformNoSystemsErr: isEn
+      ? 'Add at least one system on this page first.'
+      : 'Agrega al menos un sistema en esta página primero.',
+    uniformSuccess: (n: number, count: number) =>
+      isEn
+        ? `Assigned ${n} measures/system across ${count} systems.`
+        : `Se asignaron ${n} compases/sistema en ${count} sistemas.`,
+  }
+
+  const confidenceSummary = React.useMemo(() => {
+    if (!analysisResult) return null
+    const metaPct = Math.round((analysisResult.confidence?.metadata ?? 0) * 100)
+    const layoutPct = Math.round((analysisResult.confidence?.layout ?? 0) * 100)
+    const overallPct = Math.round(metaPct * 0.4 + layoutPct * 0.6)
+    const tier: 'high' | 'medium' | 'review' =
+      analysisResult.source === 'musicxml' || overallPct >= 85
+        ? 'high'
+        : overallPct >= 60
+          ? 'medium'
+          : 'review'
+    return { metaPct, layoutPct, overallPct, tier }
+  }, [analysisResult])
 
   useEffect(() => {
     supabase.auth.getUser().then(({ data }) => {
@@ -308,7 +371,9 @@ export default function UploadPage({ params }: { params: Promise<{ locale: strin
         } else {
           setAutoDetectedBadge(t('autoDetectedSingle', { conf: confPct }))
         }
-        setViewMode('uploaded')
+        if (output.fileType !== 'musicxml') {
+          setViewMode('uploaded')
+        }
 
         // Para PDF e Imágenes, consultar automáticamente Visión IA (failover) + MusicBrainz/OpenOpus
         if (output.fileType !== 'musicxml') {
@@ -468,6 +533,53 @@ export default function UploadPage({ params }: { params: Promise<{ locale: strin
     )
   }
 
+  const handleAutofillUniformMeasures = () => {
+    setUniformMeasuresError(null)
+    setUniformAppliedNotice(null)
+
+    const trimmed = uniformMeasuresInput.trim()
+    if (!/^\d+$/.test(trimmed)) {
+      setUniformMeasuresError(uploadUxCopy.uniformInvalidErr)
+      return
+    }
+    const parsed = parseInt(trimmed, 10)
+    if (Number.isNaN(parsed) || parsed < 1 || parsed > 64) {
+      setUniformMeasuresError(uploadUxCopy.uniformInvalidErr)
+      return
+    }
+
+    if (currentSystems.length === 0) {
+      setUniformMeasuresError(uploadUxCopy.uniformNoSystemsErr)
+      return
+    }
+
+    const startMeasure = Math.max(1, currentSystems[0]?.measureStart || 1)
+    setPagesData((prev) =>
+      prev.map((p) => {
+        if (p.pageNumber !== currentPage) return p
+        const updatedSystems = p.systems.map((sys, idx) => {
+          const sysStart = startMeasure + idx * parsed
+          const width = 0.92 / parsed
+          const measures = Array.from({ length: parsed }, (_, mIdx) => ({
+            measureNumber: sysStart + mIdx,
+            xStart: Number((0.04 + mIdx * width).toFixed(4)),
+            xEnd: Number((0.04 + (mIdx + 1) * width).toFixed(4)),
+          }))
+          return {
+            ...sys,
+            measureStart: sysStart,
+            measureCount: parsed,
+            measures,
+          }
+        })
+        return { ...p, systems: updatedSystems }
+      })
+    )
+
+    setUniformAppliedNotice(uploadUxCopy.uniformSuccess(parsed, currentSystems.length))
+    setTimeout(() => setUniformAppliedNotice(null), 4000)
+  }
+
   const handleSaveScore = async () => {
     if (isSaving) return
     setSaveError(null)
@@ -622,7 +734,10 @@ export default function UploadPage({ params }: { params: Promise<{ locale: strin
                   hasError = true
                 }
                 if (!title.trim()) {
+                  setTitleError(t('titleRequiredError'))
                   hasError = true
+                } else {
+                  setTitleError(null)
                 }
                 if (!copyrightAccepted) {
                   setConsentError(t('copyrightRequiredError'))
@@ -636,7 +751,23 @@ export default function UploadPage({ params }: { params: Promise<{ locale: strin
               className="space-y-6"
             >
               {/* File Upload Box */}
-              <div>
+              <div className="space-y-3">
+                {/* Destacado MusicXML Recomendado */}
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-2xl border border-emerald-500/35 bg-emerald-950/20 px-4 py-3">
+                  <div className="flex items-start sm:items-center gap-2.5">
+                    <div className="p-2 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 shrink-0">
+                      <FileCode2 className="w-4 h-4" />
+                    </div>
+                    <div className="space-y-0.5">
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 text-[11px] font-bold">
+                        <Sparkles className="w-3 h-3" />
+                        {uploadUxCopy.musicXmlBadge}
+                      </span>
+                      <p className="text-xs text-slate-300">{uploadUxCopy.musicXmlFormats}</p>
+                    </div>
+                  </div>
+                </div>
+
                 <div
                   className={`border-2 border-dashed rounded-2xl p-8 text-center transition-all cursor-pointer relative ${
                     fileError
@@ -646,7 +777,7 @@ export default function UploadPage({ params }: { params: Promise<{ locale: strin
                 >
                   <input
                     type="file"
-                    accept="application/pdf,image/*,.xml,.musicxml"
+                    accept="application/pdf,image/*,.xml,.musicxml,.mxl"
                     onChange={handleFileChange}
                     className="absolute inset-0 opacity-0 cursor-pointer"
                   />
@@ -655,7 +786,7 @@ export default function UploadPage({ params }: { params: Promise<{ locale: strin
                     {fileName ? fileName : t('dropzonePrompt')}
                   </p>
                   <p className="text-xs text-slate-500 mt-1">
-                    {t('dropzoneHint')}
+                    {uploadUxCopy.otherFormatsHint}
                   </p>
                 </div>
 
@@ -674,6 +805,92 @@ export default function UploadPage({ params }: { params: Promise<{ locale: strin
                         />
                       </div>
                     </div>
+                  </div>
+                )}
+
+                {/* Indicador visual de confianza de detección automática */}
+                {confidenceSummary && !isAnalyzing && (
+                  <div
+                    className={`rounded-2xl border p-4 space-y-2.5 ${
+                      confidenceSummary.tier === 'high'
+                        ? 'border-emerald-500/35 bg-emerald-950/15'
+                        : confidenceSummary.tier === 'medium'
+                          ? 'border-amber-500/35 bg-amber-950/15'
+                          : 'border-rose-500/40 bg-rose-950/15'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        {confidenceSummary.tier === 'high' ? (
+                          <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+                        ) : confidenceSummary.tier === 'medium' ? (
+                          <Sparkles className="w-4 h-4 text-amber-400 shrink-0" />
+                        ) : (
+                          <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                        )}
+                        <span className="text-xs font-semibold text-slate-200">
+                          {uploadUxCopy.confidenceTitle}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[11px] font-bold border ${
+                            confidenceSummary.tier === 'high'
+                              ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                              : confidenceSummary.tier === 'medium'
+                                ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                                : 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                          }`}
+                        >
+                          {confidenceSummary.tier === 'high'
+                            ? uploadUxCopy.confidenceHigh
+                            : confidenceSummary.tier === 'medium'
+                              ? uploadUxCopy.confidenceMedium
+                              : uploadUxCopy.confidenceReview}{' '}
+                          ({confidenceSummary.overallPct}%)
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-2 text-[11px] font-mono text-slate-400">
+                        <span>
+                          {uploadUxCopy.metaLabel}: <strong className="text-slate-200">{confidenceSummary.metaPct}%</strong>
+                        </span>
+                        <span>•</span>
+                        <span>
+                          {uploadUxCopy.layoutLabel}: <strong className="text-slate-200">{confidenceSummary.layoutPct}%</strong>
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="w-full h-1.5 rounded-full bg-slate-900 overflow-hidden">
+                      <div
+                        className={`h-full transition-all duration-300 ${
+                          confidenceSummary.tier === 'high'
+                            ? 'bg-emerald-400'
+                            : confidenceSummary.tier === 'medium'
+                              ? 'bg-amber-400'
+                              : 'bg-rose-400'
+                        }`}
+                        style={{ width: `${Math.max(8, Math.min(100, confidenceSummary.overallPct))}%` }}
+                      />
+                    </div>
+
+                    <p className="text-xs text-slate-300">
+                      {confidenceSummary.tier === 'high'
+                        ? uploadUxCopy.confidenceHighDesc
+                        : confidenceSummary.tier === 'medium'
+                          ? uploadUxCopy.confidenceMediumDesc
+                          : uploadUxCopy.confidenceReviewDesc}
+                    </p>
+
+                    {analysisResult?.warnings && analysisResult.warnings.length > 0 && (
+                      <ul className="space-y-1 pt-1 border-t border-slate-800/60">
+                        {analysisResult.warnings.slice(0, 3).map((warn, wIdx) => (
+                          <li key={wIdx} className="flex items-start gap-1.5 text-[11px] text-amber-300/90">
+                            <AlertCircle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                            <span>{warn}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
                   </div>
                 )}
 
@@ -733,8 +950,12 @@ export default function UploadPage({ params }: { params: Promise<{ locale: strin
                   required
                   placeholder={t('workTitlePlaceholder')}
                   value={title}
-                  onChange={(e) => setTitle(e.target.value)}
-                  helperText={autoDetectedBadge ? t('autoDetectedHelper') : undefined}
+                  onChange={(e) => {
+                    setTitle(e.target.value)
+                    if (e.target.value.trim()) setTitleError(null)
+                  }}
+                  errorMessage={titleError || undefined}
+                  helperText={!titleError && autoDetectedBadge ? t('autoDetectedHelper') : undefined}
                 />
 
                 <Input
@@ -1116,7 +1337,81 @@ export default function UploadPage({ params }: { params: Promise<{ locale: strin
                     </Button>
                   </CardTitle>
                   <CardDescription>{t('systemsDesc')}</CardDescription>
+                  {confidenceSummary && (
+                    <div className="mt-2 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold border w-fit bg-slate-950/80 border-slate-800 text-slate-300">
+                      <span
+                        className={`w-2 h-2 rounded-full ${
+                          confidenceSummary.tier === 'high'
+                            ? 'bg-emerald-400'
+                            : confidenceSummary.tier === 'medium'
+                              ? 'bg-amber-400'
+                              : 'bg-rose-400'
+                        }`}
+                      />
+                      <span>
+                        {confidenceSummary.tier === 'high'
+                          ? uploadUxCopy.confidenceHigh
+                          : confidenceSummary.tier === 'medium'
+                            ? uploadUxCopy.confidenceMedium
+                            : uploadUxCopy.confidenceReview}{' '}
+                        ({confidenceSummary.overallPct}%)
+                      </span>
+                    </div>
+                  )}
                 </CardHeader>
+
+                {/* Acción rápida: Autocompletar compases uniformes (validación CSS moderna sin tooltips HTML5) */}
+                <div className="mb-4 rounded-xl border border-slate-800 bg-slate-950/80 p-3 space-y-2">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-300">
+                    <Wand2 className="w-3.5 h-3.5 shrink-0" />
+                    <span>{uploadUxCopy.uniformTitle}</span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <div className="w-24 shrink-0">
+                      <label htmlFor="uniform-measures-input" className="sr-only">
+                        {uploadUxCopy.uniformInputLabel}
+                      </label>
+                      <input
+                        id="uniform-measures-input"
+                        type="text"
+                        inputMode="numeric"
+                        value={uniformMeasuresInput}
+                        onChange={(e) => {
+                          setUniformMeasuresInput(e.target.value)
+                          if (uniformMeasuresError) setUniformMeasuresError(null)
+                        }}
+                        aria-invalid={uniformMeasuresError ? 'true' : 'false'}
+                        placeholder="4"
+                        className={`w-full h-9 px-2.5 rounded-lg bg-slate-900 border text-xs font-mono text-slate-100 focus:outline-none transition-colors ${
+                          uniformMeasuresError
+                            ? 'border-rose-500/80 ring-1 ring-rose-500/40 focus:border-rose-400'
+                            : 'border-slate-800 focus:border-amber-500'
+                        }`}
+                      />
+                    </div>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      onClick={handleAutofillUniformMeasures}
+                      className="flex-1 h-9 text-xs border-amber-500/30 hover:border-amber-400/60"
+                    >
+                      {uploadUxCopy.uniformApplyBtn}
+                    </Button>
+                  </div>
+                  {uniformMeasuresError && (
+                    <p role="alert" className="flex items-center gap-1.5 text-[11px] font-medium text-rose-400">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      <span>{uniformMeasuresError}</span>
+                    </p>
+                  )}
+                  {uniformAppliedNotice && (
+                    <p role="status" className="flex items-center gap-1.5 text-[11px] font-medium text-emerald-400">
+                      <Check className="w-3.5 h-3.5 shrink-0" />
+                      <span>{uniformAppliedNotice}</span>
+                    </p>
+                  )}
+                </div>
 
                 <div className="space-y-3 max-h-[340px] overflow-y-auto pr-1">
                   {currentSystems.map((sys) => {

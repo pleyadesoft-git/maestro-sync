@@ -1,12 +1,12 @@
 'use client'
 
-import React, { useCallback, useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Card, CardHeader, CardTitle, CardDescription, Button, Input } from '@music-flow/ui'
-import { createBrowserClient } from '@music-flow/supabase'
+import { createBrowserClient, getWebPublicUrl } from '@music-flow/supabase'
 import {
   getAdminOverview,
   setUserSuspended,
-  generateCourtesyCodeAction,
+  generateCourtesyBatchAction,
   revokeCourtesyCodeAction,
   cancelSubscriptionAdminAction,
   reactivateSubscriptionAdminAction,
@@ -40,11 +40,45 @@ import {
   Sparkles,
   RotateCcw,
   X,
+  Link2,
+  Download,
+  Tag,
+  TrendingUp,
+  Layers,
 } from 'lucide-react'
 import { VisionProvidersManager } from './components/VisionProvidersManager'
 
 type AuthPhase = 'loading' | 'anon' | 'forbidden' | 'ready'
 type Notification = AdminOverview['notifications'][number]
+
+const BATCH_QUANTITY_PRESETS = [1, 5, 10, 20, 30] as const
+
+function parseCampaignNote(note: string | null): { campaign: string | null; detail: string | null } {
+  if (!note) return { campaign: null, detail: null }
+  const match = note.match(/^\[Campaña:\s*([^\]]+)\]\s*(.*)$/i)
+  if (match) {
+    return {
+      campaign: match[1].trim() || null,
+      detail: match[2].trim() || null,
+    }
+  }
+  return { campaign: null, detail: note.trim() || null }
+}
+
+function getTierShortLabel(planCode: string): string {
+  if (planCode.startsWith('orchestra')) return 'Orchestra'
+  if (planCode.startsWith('band')) return 'Band'
+  return 'Solo'
+}
+
+function escapeCsvCell(value: string | number | null | undefined): string {
+  if (value === null || value === undefined) return ''
+  const str = String(value)
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`
+  }
+  return str
+}
 
 export default function AdminDashboard() {
   const [authPhase, setAuthPhase] = useState<AuthPhase>('loading')
@@ -56,13 +90,18 @@ export default function AdminDashboard() {
   const [actionError, setActionError] = useState<string | null>(null)
   const [busyUserId, setBusyUserId] = useState<string | null>(null)
 
-  // Estados para Generación de Cortesías de 7 Días
+  // Estados para Campañas y Generación de Cortesías en Lote
   const [courtesyPlan, setCourtesyPlan] = useState<CourtesyPlanCode>('solo_monthly')
+  const [batchQuantity, setBatchQuantity] = useState<number>(1)
+  const [campaignName, setCampaignName] = useState('')
   const [courtesyNote, setCourtesyNote] = useState('')
   const [generatingCode, setGeneratingCode] = useState(false)
-  const [lastCreatedCode, setLastCreatedCode] = useState<CourtesyCodeRecord | null>(null)
-  const [copiedCode, setCopiedCode] = useState<string | null>(null)
+  const [lastCreatedBatch, setLastCreatedBatch] = useState<CourtesyCodeRecord[]>([])
+  const [copiedItemKey, setCopiedItemKey] = useState<string | null>(null)
   const [revokingCodeId, setRevokingCodeId] = useState<string | null>(null)
+  const [courtesySearch, setCourtesySearch] = useState('')
+  const [courtesyStatusFilter, setCourtesyStatusFilter] = useState<'all' | 'active' | 'redeemed' | 'revoked'>('all')
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   // Estados para Cancelación y Reactivación de Suscripciones
   const [cancelModalUser, setCancelModalUser] = useState<DashboardUser | null>(null)
@@ -307,16 +346,34 @@ export default function AdminDashboard() {
     }
   }
 
-  const handleGenerateCourtesyCode = async (e: React.FormEvent) => {
+  const buildDirectInviteUrl = useCallback((code: string): string => {
+    const webUrl = getWebPublicUrl().replace(/\/$/, '')
+    return `${webUrl}/es/login?mode=register&code=${encodeURIComponent(code)}`
+  }, [])
+
+  const handleGenerateCourtesyBatch = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault()
+    const form = e.currentTarget
+    if (!form.checkValidity()) {
+      const firstInvalid = form.querySelector(':invalid') as HTMLElement | null
+      if (firstInvalid) firstInvalid.focus()
+      return
+    }
     if (generatingCode) return
     setActionError(null)
     setGeneratingCode(true)
     try {
       const token = await getToken()
       if (!token) throw new Error('Sesión expirada. Vuelve a iniciar sesión.')
-      const created = await generateCourtesyCodeAction(token, courtesyPlan, courtesyNote)
-      setLastCreatedCode(created)
+      const { created } = await generateCourtesyBatchAction(
+        token,
+        courtesyPlan,
+        batchQuantity,
+        campaignName,
+        courtesyNote
+      )
+      setLastCreatedBatch(created)
+      setCampaignName('')
       setCourtesyNote('')
       const data = await getAdminOverview(token)
       setOverview(data)
@@ -344,15 +401,107 @@ export default function AdminDashboard() {
     }
   }
 
-  const handleCopyCode = async (code: string) => {
+  const handleCopyText = async (key: string, text: string) => {
     try {
-      await navigator.clipboard.writeText(code)
-      setCopiedCode(code)
-      setTimeout(() => setCopiedCode(null), 2500)
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text)
+      } else {
+        const textarea = document.createElement('textarea')
+        textarea.value = text
+        textarea.style.position = 'fixed'
+        textarea.style.opacity = '0'
+        document.body.appendChild(textarea)
+        textarea.select()
+        document.execCommand('copy')
+        document.body.removeChild(textarea)
+      }
+      setCopiedItemKey(key)
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = setTimeout(() => setCopiedItemKey(null), 2500)
     } catch {
-      // fallback
+      // fallback silencioso
     }
   }
+
+  const handleExportCourtesyCsv = (codesToExport: CourtesyCodeRecord[], tag?: string) => {
+    if (codesToExport.length === 0) return
+    const headers = [
+      'code',
+      'plan_code',
+      'duration_days',
+      'status',
+      'campaign_note',
+      'invite_url',
+      'created_at',
+      'redeemed_at',
+    ]
+    const rows = codesToExport.map((c) => [
+      escapeCsvCell(c.code),
+      escapeCsvCell(c.planCode),
+      escapeCsvCell(c.durationDays || 7),
+      escapeCsvCell(c.status),
+      escapeCsvCell(c.note ?? ''),
+      escapeCsvCell(buildDirectInviteUrl(c.code)),
+      escapeCsvCell(c.createdAt),
+      escapeCsvCell(c.redeemedAt ?? ''),
+    ])
+
+    const csvContent = '\uFEFF' + [headers.join(','), ...rows.map((r) => r.join(','))].join('\r\n')
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    const dateStamp = new Date().toISOString().slice(0, 10)
+    const safeTag = (tag || 'campana')
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '')
+      .slice(0, 32)
+    link.href = url
+    link.download = `maestrosync-cortesias-${safeTag || 'campana'}-${dateStamp}.csv`
+    document.body.appendChild(link)
+    link.click()
+    document.body.removeChild(link)
+    URL.revokeObjectURL(url)
+  }
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+    }
+  }, [])
+
+  const uniqueCampaigns = useMemo(() => {
+    const list = overview?.courtesyCodes ?? []
+    const set = new Set<string>()
+    for (const c of list) {
+      const { campaign } = parseCampaignNote(c.note)
+      if (campaign) set.add(campaign)
+    }
+    return Array.from(set).slice(0, 8)
+  }, [overview?.courtesyCodes])
+
+  const filteredCourtesyCodes = useMemo(() => {
+    const list = overview?.courtesyCodes ?? []
+    const q = courtesySearch.trim().toLowerCase()
+    return list.filter((c) => {
+      if (courtesyStatusFilter === 'active' && c.status !== 'active') return false
+      if (courtesyStatusFilter === 'redeemed' && c.status !== 'redeemed') return false
+      if (courtesyStatusFilter === 'revoked' && c.status !== 'revoked' && c.status !== 'expired') {
+        return false
+      }
+      if (!q) return true
+      return (
+        c.code.toLowerCase().includes(q) ||
+        c.planName.toLowerCase().includes(q) ||
+        c.planCode.toLowerCase().includes(q) ||
+        (c.note || '').toLowerCase().includes(q) ||
+        (c.redeemedByEmail || '').toLowerCase().includes(q) ||
+        (c.redeemedByName || '').toLowerCase().includes(q)
+      )
+    })
+  }, [overview?.courtesyCodes, courtesySearch, courtesyStatusFilter])
 
   /* ---------------- Puerta de autenticación ---------------- */
 
@@ -501,6 +650,16 @@ export default function AdminDashboard() {
   const superAdmins = overview?.superAdmins ?? []
   const courtesyCodes = overview?.courtesyCodes ?? []
   const topWorks = overview?.topWorks ?? []
+
+  // Métricas de conversión para Campañas de Cortesía B2B
+  const courtesyTotalIssued = courtesyCodes.length
+  const courtesyActiveCount = courtesyCodes.filter((c) => c.status === 'active').length
+  const courtesyRedeemedCount = courtesyCodes.filter((c) => c.status === 'redeemed').length
+  const courtesyRevokedCount = courtesyCodes.filter(
+    (c) => c.status === 'revoked' || c.status === 'expired'
+  ).length
+  const courtesyActivationRate =
+    courtesyTotalIssued > 0 ? Math.round((courtesyRedeemedCount / courtesyTotalIssued) * 1000) / 10 : 0
 
   // Filtrado de usuarios clientes
   const filteredUsers = users.filter((u) => {
@@ -1090,9 +1249,99 @@ export default function AdminDashboard() {
           </Card>
         )}
 
-        {/* TAB 3: CORTESÍAS DE 7 DÍAS */}
+        {/* TAB 3: CAMPAÑAS DE CORTESÍA B2B */}
         {activeTab === 'courtesies' && (
           <div className="space-y-6">
+            {/* KPIs de Conversión de Campañas de Cortesía */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              <Card className="border-slate-800 bg-slate-900/80">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <p className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
+                      Códigos Emitidos
+                    </p>
+                    <h3 className="text-2xl font-bold text-slate-100 mt-1">
+                      {courtesyTotalIssued}
+                    </h3>
+                  </div>
+                  <div className="w-9 h-9 rounded-xl bg-slate-800 flex items-center justify-center text-slate-300">
+                    <Layers className="w-4 h-4" />
+                  </div>
+                </div>
+                <p className="mt-2 text-[11px] text-slate-500">
+                  Total histórico en campañas B2B
+                </p>
+              </Card>
+
+              <Card className="border-emerald-500/20 bg-slate-900/80">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <p className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
+                      Activos Disponibles
+                    </p>
+                    <h3 className="text-2xl font-bold text-emerald-400 mt-1">
+                      {courtesyActiveCount}
+                    </h3>
+                  </div>
+                  <div className="w-9 h-9 rounded-xl bg-emerald-500/10 flex items-center justify-center text-emerald-400">
+                    <CheckCircle2 className="w-4 h-4" />
+                  </div>
+                </div>
+                <p className="mt-2 text-[11px] text-slate-500">
+                  Listos para compartir y canjear
+                </p>
+              </Card>
+
+              <Card className="border-sky-500/20 bg-slate-900/80">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <p className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
+                      Canjeados
+                    </p>
+                    <h3 className="text-2xl font-bold text-sky-400 mt-1">
+                      {courtesyRedeemedCount}
+                    </h3>
+                  </div>
+                  <div className="w-9 h-9 rounded-xl bg-sky-500/10 flex items-center justify-center text-sky-400">
+                    <Gift className="w-4 h-4" />
+                  </div>
+                </div>
+                <p className="mt-2 text-[11px] text-slate-500">
+                  Cuentas activadas con invitación
+                </p>
+              </Card>
+
+              <Card className="border-amber-500/30 bg-slate-900/80">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <p className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
+                      Tasa de Activación
+                    </p>
+                    <h3 className="text-2xl font-bold text-amber-400 mt-1">
+                      {Number.isInteger(courtesyActivationRate)
+                        ? `${courtesyActivationRate}%`
+                        : `${courtesyActivationRate.toFixed(1)}%`}
+                    </h3>
+                  </div>
+                  <div className="w-9 h-9 rounded-xl bg-amber-500/15 flex items-center justify-center text-amber-400">
+                    <TrendingUp className="w-4 h-4" />
+                  </div>
+                </div>
+                <div className="mt-2 space-y-1.5">
+                  <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
+                    <div
+                      className="h-full rounded-full bg-amber-500 transition-all duration-300"
+                      style={{ width: `${Math.min(100, courtesyActivationRate)}%` }}
+                    />
+                  </div>
+                  <p className="text-[11px] text-slate-500">
+                    {courtesyRedeemedCount} de {courtesyTotalIssued} emitidos
+                  </p>
+                </div>
+              </Card>
+            </div>
+
+            {/* Generador en Lote para Campañas B2B */}
             <Card className="border-amber-500/30 bg-slate-900/80">
               <CardHeader>
                 <div className="flex items-center gap-2.5">
@@ -1100,18 +1349,18 @@ export default function AdminDashboard() {
                     <Gift className="w-5 h-5" />
                   </div>
                   <div>
-                    <CardTitle>Generar Código de Cortesía (7 Días)</CardTitle>
+                    <CardTitle>Generar Campaña de Cortesía en Lote (7 días)</CardTitle>
                     <CardDescription>
-                      Genera un código de uso único que otorga 7 días gratuitos en el tier seleccionado (Solo, Band u Orchestra).
+                      Emite de 1 a 50 códigos de uso único con enlaces directos de invitación pre-llenados para directores, iglesias, bandas u orquestas (duración estándar: 7 días gratis).
                     </CardDescription>
                   </div>
                 </div>
               </CardHeader>
 
-              <form onSubmit={handleGenerateCourtesyCode} className="space-y-5">
+              <form noValidate onSubmit={handleGenerateCourtesyBatch} className="space-y-5">
                 <fieldset className="space-y-2.5">
                   <legend className="text-xs font-semibold text-slate-400 uppercase tracking-wider">
-                    1. Selecciona el Tier de la Cortesía (7 días)
+                    1. Selecciona el Plan de la Cortesía (7 días gratis)
                   </legend>
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
                     {[
@@ -1167,87 +1416,373 @@ export default function AdminDashboard() {
                   </div>
                 </fieldset>
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 items-end">
-                  <div className="sm:col-span-2">
+                {/* Paso 2: Cantidad en Lote */}
+                <fieldset className="space-y-2.5">
+                  <legend className="text-xs font-semibold text-slate-400 uppercase tracking-wider">
+                    2. Cantidad en Lote (1 a 50 códigos)
+                  </legend>
+                  <div className="flex flex-wrap items-end gap-3 pt-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {BATCH_QUANTITY_PRESETS.map((qty) => {
+                        const active = batchQuantity === qty
+                        return (
+                          <button
+                            key={qty}
+                            type="button"
+                            aria-pressed={active}
+                            onClick={() => setBatchQuantity(qty)}
+                            className={`h-11 min-w-[3.25rem] px-3.5 rounded-xl text-sm font-bold border transition-all ${
+                              active
+                                ? 'bg-amber-500 text-slate-950 border-amber-400 shadow-lg shadow-amber-500/20'
+                                : 'bg-slate-950 text-slate-300 border-slate-800 hover:border-amber-500/50 hover:text-amber-300'
+                            }`}
+                          >
+                            {qty === 1 ? '1 código' : `${qty} códigos`}
+                          </button>
+                        )
+                      })}
+                    </div>
+
+                    <div className="w-36">
+                      <Input
+                        label="Cantidad exacta"
+                        type="number"
+                        min={1}
+                        max={50}
+                        required
+                        value={batchQuantity}
+                        onChange={(e) => {
+                          const v = Number(e.target.value)
+                          setBatchQuantity(Number.isFinite(v) ? v : 1)
+                        }}
+                      />
+                    </div>
+                  </div>
+                </fieldset>
+
+                {/* Paso 3: Etiqueta de Campaña, Nota y Acción */}
+                <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-end">
+                  <div className="md:col-span-4">
+                    <Input
+                      label="Etiqueta de Campaña (Opcional)"
+                      type="text"
+                      maxLength={60}
+                      placeholder="Ej. Iglesias Nov / TikTok Directores"
+                      value={campaignName}
+                      onChange={(e) => setCampaignName(e.target.value)}
+                      leftIcon={<Tag className="w-4 h-4" />}
+                    />
+                  </div>
+                  <div className="md:col-span-5">
                     <Input
                       label="Nota o Destinatario (Opcional)"
                       type="text"
-                      placeholder="Ej. Cortesía Director Invitado Filarmónica / Festival..."
+                      maxLength={140}
+                      placeholder="Ej. Director Invitado Filarmónica / Festival..."
                       value={courtesyNote}
                       onChange={(e) => setCourtesyNote(e.target.value)}
                     />
                   </div>
-                  <Button
-                    type="submit"
-                    variant="primary"
-                    disabled={generatingCode}
-                    className="h-11 w-full font-semibold"
-                  >
-                    {generatingCode ? (
-                      <>
-                        <Loader2 className="w-4 h-4 mr-2 animate-spin" />
-                        Generando…
-                      </>
-                    ) : (
-                      <>
-                        <Plus className="w-4 h-4 mr-1.5" />
-                        Generar Código (7 Días)
-                      </>
-                    )}
-                  </Button>
-                </div>
-              </form>
-
-              {lastCreatedCode && (
-                <div
-                  role="status"
-                  className="mt-6 p-4 rounded-xl border border-emerald-500/40 bg-emerald-950/20 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
-                >
-                  <div className="space-y-1">
-                    <div className="flex items-center gap-2 text-xs font-semibold text-emerald-400">
-                      <CheckCircle2 className="w-4 h-4" />
-                      <span>¡Código de cortesía de 7 días generado con éxito!</span>
-                    </div>
-                    <p className="text-xs text-slate-300">
-                      Tier: <strong>{lastCreatedCode.planName}</strong> • Compártelo con el usuario para que lo canjee al registrarse o en la sección de Planes.
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <code className="px-3.5 py-2 rounded-xl bg-slate-950 border border-amber-500/40 font-mono text-base font-extrabold text-amber-400 tracking-wider">
-                      {lastCreatedCode.code}
-                    </code>
+                  <div className="md:col-span-3">
                     <Button
-                      type="button"
-                      variant="secondary"
-                      size="sm"
-                      onClick={() => handleCopyCode(lastCreatedCode.code)}
+                      type="submit"
+                      variant="primary"
+                      disabled={generatingCode}
+                      className="h-11 w-full font-semibold"
                     >
-                      {copiedCode === lastCreatedCode.code ? (
+                      {generatingCode ? (
                         <>
-                          <Check className="w-4 h-4 mr-1 text-emerald-400" />
-                          Copiado
+                          <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                          Generando ({batchQuantity})…
                         </>
                       ) : (
                         <>
-                          <Copy className="w-4 h-4 mr-1" />
-                          Copiar
+                          <Plus className="w-4 h-4 mr-1.5" />
+                          {batchQuantity === 1
+                            ? 'Generar 1 Código (7d)'
+                            : `Generar Lote (${batchQuantity})`}
                         </>
                       )}
                     </Button>
                   </div>
                 </div>
+
+                <div className="rounded-xl border border-slate-800 bg-slate-950/70 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+                  <span className="flex items-center gap-1.5">
+                    <Link2 className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                    Formato de enlace directo generado automáticamente:
+                  </span>
+                  <code className="font-mono text-amber-300/90 break-all">
+                    {buildDirectInviteUrl(
+                      courtesyPlan === 'orchestra_monthly'
+                        ? 'MS-ORCH-XXXXXX'
+                        : courtesyPlan === 'band_monthly'
+                          ? 'MS-BAND-XXXXXX'
+                          : 'MS-SOLO-XXXXXX'
+                    )}
+                  </code>
+                </div>
+              </form>
+
+              {/* Resumen del Lote Recién Generado */}
+              {lastCreatedBatch.length > 0 && (
+                <div
+                  role="status"
+                  className="mt-6 p-4 rounded-2xl border border-emerald-500/40 bg-emerald-950/20 space-y-4"
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-2 text-xs font-bold text-emerald-400">
+                        <CheckCircle2 className="w-4 h-4 shrink-0" />
+                        <span>
+                          {lastCreatedBatch.length === 1
+                            ? `¡1 código de cortesía (${lastCreatedBatch[0].durationDays} días) generado con éxito!`
+                            : `¡Lote de ${lastCreatedBatch.length} códigos (${lastCreatedBatch[0].durationDays} días c/u) generado con éxito!`}
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-300">
+                        Plan: <strong>{lastCreatedBatch[0].planName}</strong>
+                        {lastCreatedBatch[0].note ? ` • ${lastCreatedBatch[0].note}` : ''}
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      {lastCreatedBatch.length > 1 && (
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          onClick={() =>
+                            handleCopyText(
+                              'batch-links',
+                              lastCreatedBatch
+                                .map((item) => buildDirectInviteUrl(item.code))
+                                .join('\n')
+                            )
+                          }
+                        >
+                          {copiedItemKey === 'batch-links' ? (
+                            <>
+                              <Check className="w-3.5 h-3.5 mr-1.5 text-emerald-400" />
+                              Enlaces copiados
+                            </>
+                          ) : (
+                            <>
+                              <Link2 className="w-3.5 h-3.5 mr-1.5" />
+                              Copiar {lastCreatedBatch.length} Enlaces
+                            </>
+                          )}
+                        </Button>
+                      )}
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() =>
+                          handleExportCourtesyCsv(
+                            lastCreatedBatch,
+                            parseCampaignNote(lastCreatedBatch[0].note).campaign || 'lote-reciente'
+                          )
+                        }
+                        className="border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/10"
+                      >
+                        <Download className="w-3.5 h-3.5 mr-1.5" />
+                        Exportar CSV del Lote
+                      </Button>
+                    </div>
+                  </div>
+
+                  <div className="max-h-72 overflow-y-auto space-y-2 pr-1">
+                    {lastCreatedBatch.map((item) => {
+                      const inviteUrl = buildDirectInviteUrl(item.code)
+                      const codeKey = `batch-code:${item.code}`
+                      const linkKey = `batch-link:${item.code}`
+                      return (
+                        <div
+                          key={item.id}
+                          className="p-2.5 rounded-xl bg-slate-950/90 border border-slate-800 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5"
+                        >
+                          <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+                            <code className="px-2.5 py-1 rounded-lg bg-amber-500/10 border border-amber-500/30 font-mono text-xs font-extrabold text-amber-400 tracking-wider shrink-0">
+                              {item.code}
+                            </code>
+                            <span className="text-[11px] font-mono text-slate-400 truncate max-w-md">
+                              {inviteUrl}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <Button
+                              type="button"
+                              variant="secondary"
+                              size="sm"
+                              onClick={() => handleCopyText(codeKey, item.code)}
+                            >
+                              {copiedItemKey === codeKey ? (
+                                <>
+                                  <Check className="w-3.5 h-3.5 mr-1 text-emerald-400" />
+                                  Copiado
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="w-3.5 h-3.5 mr-1" />
+                                  Copiar Código
+                                </>
+                              )}
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              onClick={() => handleCopyText(linkKey, inviteUrl)}
+                              className="border-amber-500/40 text-amber-300 hover:bg-amber-500/10"
+                            >
+                              {copiedItemKey === linkKey ? (
+                                <>
+                                  <Check className="w-3.5 h-3.5 mr-1 text-emerald-400" />
+                                  Enlace copiado
+                                </>
+                              ) : (
+                                <>
+                                  <Link2 className="w-3.5 h-3.5 mr-1" />
+                                  Copiar Enlace Directo
+                                </>
+                              )}
+                            </Button>
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                </div>
               )}
             </Card>
 
+            {/* Historial y Exportación CSV de Campañas */}
             <Card>
               <CardHeader>
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
                   <div>
-                    <CardTitle>Historial de Códigos de Cortesía</CardTitle>
+                    <CardTitle>Historial de Códigos y Campañas B2B</CardTitle>
                     <CardDescription>
-                      {stats.courtesyCodesActive} disponibles para canje • {stats.courtesyCodesRedeemed} canjeados
+                      Mostrando {filteredCourtesyCodes.length} de {courtesyTotalIssued} códigos • {courtesyActiveCount} disponibles • {courtesyRedeemedCount} canjeados
                     </CardDescription>
                   </div>
+
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <div className="relative">
+                      <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        aria-label="Filtrar códigos por campaña, código o usuario"
+                        placeholder="Filtrar por campaña, código o nota…"
+                        value={courtesySearch}
+                        onChange={(e) => setCourtesySearch(e.target.value)}
+                        className="pl-9 pr-8 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-amber-400 w-64"
+                      />
+                      {courtesySearch && (
+                        <button
+                          type="button"
+                          onClick={() => setCourtesySearch('')}
+                          aria-label="Limpiar filtro"
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-200"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      disabled={filteredCourtesyCodes.length === 0}
+                      onClick={() =>
+                        handleExportCourtesyCsv(
+                          filteredCourtesyCodes,
+                          courtesySearch.trim() || courtesyStatusFilter
+                        )
+                      }
+                      className="h-9 border-amber-500/40 text-amber-300 hover:bg-amber-500/10"
+                    >
+                      <Download className="w-4 h-4 mr-1.5" />
+                      Exportar CSV de Campaña ({filteredCourtesyCodes.length})
+                    </Button>
+                  </div>
+                </div>
+
+                {/* Filtros rápidos de estado y etiquetas de campaña */}
+                <div className="flex flex-wrap items-center gap-2 pt-4 border-t border-slate-800/60 mt-4">
+                  <button
+                    type="button"
+                    onClick={() => setCourtesyStatusFilter('all')}
+                    className={`px-3 py-1 rounded-lg text-xs font-semibold transition-all ${
+                      courtesyStatusFilter === 'all'
+                        ? 'bg-slate-700 text-slate-100 shadow'
+                        : 'bg-slate-900 text-slate-400 hover:text-slate-200 border border-slate-800'
+                    }`}
+                  >
+                    Todos ({courtesyTotalIssued})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCourtesyStatusFilter('active')}
+                    className={`px-3 py-1 rounded-lg text-xs font-semibold transition-all flex items-center gap-1.5 ${
+                      courtesyStatusFilter === 'active'
+                        ? 'bg-emerald-500 text-slate-950 font-bold shadow'
+                        : 'bg-emerald-500/10 text-emerald-400 hover:bg-emerald-500/20 border border-emerald-500/30'
+                    }`}
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    Disponibles ({courtesyActiveCount})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCourtesyStatusFilter('redeemed')}
+                    className={`px-3 py-1 rounded-lg text-xs font-semibold transition-all flex items-center gap-1.5 ${
+                      courtesyStatusFilter === 'redeemed'
+                        ? 'bg-sky-500 text-slate-950 font-bold shadow'
+                        : 'bg-sky-500/10 text-sky-400 hover:bg-sky-500/20 border border-sky-500/30'
+                    }`}
+                  >
+                    <Gift className="w-3.5 h-3.5" />
+                    Canjeados ({courtesyRedeemedCount})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCourtesyStatusFilter('revoked')}
+                    className={`px-3 py-1 rounded-lg text-xs font-semibold transition-all flex items-center gap-1.5 ${
+                      courtesyStatusFilter === 'revoked'
+                        ? 'bg-slate-600 text-slate-100 shadow'
+                        : 'bg-slate-900 text-slate-400 hover:text-slate-200 border border-slate-800'
+                    }`}
+                  >
+                    <XCircle className="w-3.5 h-3.5" />
+                    Revocados ({courtesyRevokedCount})
+                  </button>
+
+                  {uniqueCampaigns.length > 0 && (
+                    <>
+                      <span className="h-4 w-px bg-slate-800 mx-1 hidden sm:inline-block" />
+                      {uniqueCampaigns.map((camp) => {
+                        const isSelected = courtesySearch.trim().toLowerCase() === camp.toLowerCase()
+                        return (
+                          <button
+                            key={camp}
+                            type="button"
+                            onClick={() => setCourtesySearch(isSelected ? '' : camp)}
+                            className={`px-2.5 py-1 rounded-lg text-xs font-medium transition-all flex items-center gap-1 border ${
+                              isSelected
+                                ? 'bg-amber-500 text-slate-950 border-amber-400 font-bold'
+                                : 'bg-amber-500/10 text-amber-300 border-amber-500/25 hover:bg-amber-500/20'
+                            }`}
+                          >
+                            <Tag className="w-3 h-3" />
+                            {camp}
+                          </button>
+                        )
+                      })}
+                    </>
+                  )}
                 </div>
               </CardHeader>
 
@@ -1256,116 +1791,175 @@ export default function AdminDashboard() {
                   <thead>
                     <tr className="border-b border-slate-800 text-xs font-semibold text-slate-400 uppercase tracking-wider">
                       <th className="py-3 px-4">Código</th>
-                      <th className="py-3 px-4">Tier (7 Días)</th>
+                      <th className="py-3 px-4">Plan & Duración</th>
                       <th className="py-3 px-4">Estado</th>
-                      <th className="py-3 px-4">Nota / Destinatario</th>
+                      <th className="py-3 px-4">Campaña / Nota</th>
                       <th className="py-3 px-4">Canjeado Por</th>
                       <th className="py-3 px-4">Creado</th>
                       <th className="py-3 px-4 text-right">Acciones</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/60">
-                    {courtesyCodes.length === 0 ? (
+                    {filteredCourtesyCodes.length === 0 ? (
                       <tr>
                         <td colSpan={7} className="py-8 text-center text-sm text-slate-500">
-                          Aún no se han generado códigos de cortesía.
+                          {courtesyCodes.length === 0
+                            ? 'Aún no se han generado códigos de cortesía.'
+                            : 'Ningún código coincide con el filtro de campaña o estado actual.'}
                         </td>
                       </tr>
                     ) : (
-                      courtesyCodes.map((c) => (
-                        <tr key={c.id} className="hover:bg-slate-900/50 transition-colors">
-                          <td className="py-3.5 px-4">
-                            <div className="flex items-center gap-2">
-                              <code className="font-mono font-bold text-amber-400 bg-amber-500/10 px-2.5 py-1 rounded-lg border border-amber-500/20 text-xs">
+                      filteredCourtesyCodes.map((c) => {
+                        const inviteUrl = buildDirectInviteUrl(c.code)
+                        const codeKey = `row-code:${c.code}`
+                        const linkKey = `row-link:${c.code}`
+                        const { campaign, detail } = parseCampaignNote(c.note)
+                        const durationDays = c.durationDays || 7
+
+                        return (
+                          <tr key={c.id} className="hover:bg-slate-900/50 transition-colors">
+                            <td className="py-3.5 px-4">
+                              <code className="font-mono font-bold text-amber-400 bg-amber-500/10 px-2.5 py-1 rounded-lg border border-amber-500/20 text-xs whitespace-nowrap">
                                 {c.code}
                               </code>
-                              <button
-                                type="button"
-                                onClick={() => handleCopyCode(c.code)}
-                                title="Copiar código"
-                                className="p-1.5 rounded-lg text-slate-400 hover:text-amber-400 hover:bg-slate-800 transition-colors"
-                              >
-                                {copiedCode === c.code ? (
-                                  <Check className="w-3.5 h-3.5 text-emerald-400" />
-                                ) : (
-                                  <Copy className="w-3.5 h-3.5" />
-                                )}
-                              </button>
-                            </div>
-                          </td>
-                          <td className="py-3.5 px-4 text-xs font-semibold text-slate-200">
-                            {c.planName}
-                          </td>
-                          <td className="py-3.5 px-4">
-                            {c.status === 'active' && (
-                              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
-                                <CheckCircle2 className="w-3 h-3" /> Disponible
-                              </span>
-                            )}
-                            {c.status === 'redeemed' && (
-                              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-sky-500/10 text-sky-400 border border-sky-500/20">
-                                <Gift className="w-3 h-3" /> Canjeado
-                              </span>
-                            )}
-                            {(c.status === 'revoked' || c.status === 'expired') && (
-                              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-800 text-slate-400 border border-slate-700">
-                                <XCircle className="w-3 h-3" /> Revocado
-                              </span>
-                            )}
-                          </td>
-                          <td className="py-3.5 px-4 text-xs text-slate-300">
-                            {c.note || <span className="text-slate-500">—</span>}
-                          </td>
-                          <td className="py-3.5 px-4 text-xs">
-                            {c.status === 'redeemed' ? (
-                              <div>
-                                <div className="font-semibold text-slate-200">
-                                  {c.redeemedByName || c.redeemedByEmail || 'Usuario registrado'}
+                            </td>
+                            <td className="py-3.5 px-4">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="text-xs font-semibold text-slate-100">
+                                  {getTierShortLabel(c.planCode)}
+                                </span>
+                                <span className="text-[11px] font-medium px-2 py-0.5 rounded-md bg-slate-800 text-amber-300 border border-slate-700 whitespace-nowrap">
+                                  {durationDays} {durationDays === 1 ? 'día' : 'días'}
+                                </span>
+                              </div>
+                            </td>
+                            <td className="py-3.5 px-4">
+                              {c.status === 'active' && (
+                                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                                  <CheckCircle2 className="w-3 h-3" /> Disponible
+                                </span>
+                              )}
+                              {c.status === 'redeemed' && (
+                                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-sky-500/10 text-sky-400 border border-sky-500/20">
+                                  <Gift className="w-3 h-3" /> Canjeado
+                                </span>
+                              )}
+                              {(c.status === 'revoked' || c.status === 'expired') && (
+                                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-800 text-slate-400 border border-slate-700">
+                                  <XCircle className="w-3 h-3" /> {c.status === 'expired' ? 'Expirado' : 'Revocado'}
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-3.5 px-4 text-xs text-slate-300">
+                              {campaign || detail ? (
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  {campaign && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setCourtesySearch(campaign)}
+                                      title="Filtrar por esta campaña"
+                                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-amber-500/10 text-amber-300 border border-amber-500/25 hover:bg-amber-500/20 transition-colors"
+                                    >
+                                      <Tag className="w-3 h-3" />
+                                      {campaign}
+                                    </button>
+                                  )}
+                                  {detail && <span className="text-slate-300">{detail}</span>}
                                 </div>
-                                {c.redeemedByEmail && (
-                                  <div className="text-[11px] text-slate-400 font-mono">
-                                    {c.redeemedByEmail}
+                              ) : (
+                                <span className="text-slate-500">—</span>
+                              )}
+                            </td>
+                            <td className="py-3.5 px-4 text-xs">
+                              {c.status === 'redeemed' ? (
+                                <div>
+                                  <div className="font-semibold text-slate-200">
+                                    {c.redeemedByName || c.redeemedByEmail || 'Usuario registrado'}
                                   </div>
-                                )}
-                                {c.redeemedAt && (
-                                  <div className="text-[10px] text-slate-500">
-                                    {new Date(c.redeemedAt).toLocaleDateString('es-ES', {
-                                      day: '2-digit',
-                                      month: 'short',
-                                      year: 'numeric',
-                                    })}
-                                  </div>
+                                  {c.redeemedByEmail && (
+                                    <div className="text-[11px] text-slate-400 font-mono">
+                                      {c.redeemedByEmail}
+                                    </div>
+                                  )}
+                                  {c.redeemedAt && (
+                                    <div className="text-[10px] text-slate-500">
+                                      {new Date(c.redeemedAt).toLocaleDateString('es-ES', {
+                                        day: '2-digit',
+                                        month: 'short',
+                                        year: 'numeric',
+                                      })}
+                                    </div>
+                                  )}
+                                </div>
+                              ) : (
+                                <span className="text-slate-500">Sin canjear</span>
+                              )}
+                            </td>
+                            <td className="py-3.5 px-4 text-xs text-slate-400 whitespace-nowrap">
+                              {new Date(c.createdAt).toLocaleDateString('es-ES', {
+                                day: '2-digit',
+                                month: 'short',
+                                year: 'numeric',
+                              })}
+                            </td>
+                            <td className="py-3.5 px-4 text-right">
+                              <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                                <Button
+                                  type="button"
+                                  variant="secondary"
+                                  size="sm"
+                                  onClick={() => handleCopyText(codeKey, c.code)}
+                                  className="text-xs px-2.5"
+                                >
+                                  {copiedItemKey === codeKey ? (
+                                    <>
+                                      <Check className="w-3.5 h-3.5 mr-1 text-emerald-400" />
+                                      Copiado
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Copy className="w-3.5 h-3.5 mr-1" />
+                                      Copiar Código
+                                    </>
+                                  )}
+                                </Button>
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="sm"
+                                  onClick={() => handleCopyText(linkKey, inviteUrl)}
+                                  className="text-xs px-2.5 border-amber-500/35 text-amber-300 hover:bg-amber-500/10"
+                                >
+                                  {copiedItemKey === linkKey ? (
+                                    <>
+                                      <Check className="w-3.5 h-3.5 mr-1 text-emerald-400" />
+                                      Enlace copiado
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Link2 className="w-3.5 h-3.5 mr-1" />
+                                      Copiar Enlace Directo
+                                    </>
+                                  )}
+                                </Button>
+                                {c.status === 'active' && (
+                                  <Button
+                                    type="button"
+                                    variant="danger"
+                                    size="sm"
+                                    disabled={revokingCodeId === c.id}
+                                    onClick={() => handleRevokeCourtesyCode(c.id)}
+                                    className="text-xs px-2.5"
+                                  >
+                                    <XCircle className="w-3.5 h-3.5 mr-1" />
+                                    {revokingCodeId === c.id ? 'Revocando…' : 'Revocar'}
+                                  </Button>
                                 )}
                               </div>
-                            ) : (
-                              <span className="text-slate-500">Sin canjear</span>
-                            )}
-                          </td>
-                          <td className="py-3.5 px-4 text-xs text-slate-400">
-                            {new Date(c.createdAt).toLocaleDateString('es-ES', {
-                              day: '2-digit',
-                              month: 'short',
-                              year: 'numeric',
-                            })}
-                          </td>
-                          <td className="py-3.5 px-4 text-right">
-                            {c.status === 'active' ? (
-                              <Button
-                                type="button"
-                                variant="danger"
-                                size="sm"
-                                disabled={revokingCodeId === c.id}
-                                onClick={() => handleRevokeCourtesyCode(c.id)}
-                              >
-                                <XCircle className="w-3.5 h-3.5 mr-1" />
-                                {revokingCodeId === c.id ? 'Revocando…' : 'Revocar'}
-                              </Button>
-                            ) : (
-                              <span className="text-xs text-slate-600">—</span>
-                            )}
-                          </td>
-                        </tr>
-                      ))
+                            </td>
+                          </tr>
+                        )
+                      })
                     )}
                   </tbody>
                 </table>

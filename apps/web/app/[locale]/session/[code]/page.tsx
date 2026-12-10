@@ -10,10 +10,18 @@ import {
   type ScoreSystemData,
   type MeasureIndicatorStyle,
 } from '@music-flow/ui'
-import { usePlaybackStore, useSessionStore } from '@music-flow/stores'
+import { usePlaybackStore, useSessionStore, type RehearsalMark } from '@music-flow/stores'
 import { createBrowserClient } from '@music-flow/supabase'
 import { renderPdfToDataUrl } from '@/lib/pdfRenderer'
+import {
+  saveCachedSessionScore,
+  loadCachedSessionScore,
+} from '@/lib/offlineScoreCache'
+import { useStandConnection } from '@/lib/useStandConnection'
 import LanguageSwitcher from '../../../components/LanguageSwitcher'
+import DirectorTapTempo from '../../../components/session/DirectorTapTempo'
+import RehearsalMarksBar from '../../../components/session/RehearsalMarksBar'
+import RoomInviteQrModal from '../../../components/session/RoomInviteQrModal'
 import {
   Play,
   Pause,
@@ -37,6 +45,9 @@ import {
   Sparkles,
   Timer,
   HandMetal,
+  QrCode as QrCodeIcon,
+  WifiOff,
+  RefreshCw,
 } from 'lucide-react'
 
 type PlaybackStatus = 'waiting' | 'playing' | 'paused' | 'stopped' | 'ended'
@@ -46,6 +57,11 @@ type PlaybackPayload = {
   tempoBpm: number
   currentMeasure: number
   playbackStartedAt: string | null
+  fermataHold?: boolean
+}
+
+type RehearsalMarksPayload = {
+  marks: RehearsalMark[]
 }
 
 type PresenceInfo = {
@@ -186,9 +202,14 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
     currentMeasure,
     timeSignature,
     timeSignatureBeats,
+    isHoldingFermata,
+    rehearsalMarks,
     setPlayback,
     setMeasure,
     setTimeSignature,
+    setHoldingFermata,
+    setRehearsalMarks,
+    resetRehearsalMarks,
   } = usePlaybackStore()
   const { setSession, clearSession } = useSessionStore()
 
@@ -201,6 +222,8 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
   const [scorePages, setScorePages] = useState<ScorePageData[]>([])
   const [scoreSystems, setScoreSystems] = useState<ScoreSystemData[]>(FALLBACK_SYSTEMS)
   const [musicXmlUrl, setMusicXmlUrl] = useState<string | null>(null)
+  const [musicXmlText, setMusicXmlText] = useState<string | null>(null)
+  const [channelStatus, setChannelStatus] = useState<string | null>(null)
   const [totalMeasures, setTotalMeasures] = useState<number | null>(null)
   const [connectedUsers, setConnectedUsers] = useState<PresenceInfo[]>([])
   const [userId, setUserId] = useState<string | null>(null)
@@ -221,6 +244,8 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
   const [scoreViewMode, setScoreViewMode] = useState<'facsimile' | 'digital'>('facsimile')
   const [isTranscribingOmr, setIsTranscribingOmr] = useState(false)
   const [syncMode, setSyncMode] = useState<'metronome' | 'manual'>('metronome')
+  const [manualStepMode, setManualStepMode] = useState<'measure' | 'system'>('measure')
+  const [showInviteModal, setShowInviteModal] = useState(false)
   const [showStandManager, setShowStandManager] = useState(false)
   const [showSettings, setShowSettings] = useState(false)
   const [notification, setNotification] = useState<string | null>(null)
@@ -237,6 +262,14 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
   const sessionIdRef = useRef<string | null>(null)
   const totalMeasuresRef = useRef<number | null>(null)
   const isDirectorRef = useRef(false)
+  const isHoldingFermataRef = useRef(isHoldingFermata)
+  const rehearsalMarksRef = useRef<RehearsalMark[]>(rehearsalMarks)
+  const tempoBpmRef = useRef(tempoBpm)
+  const statusRef = useRef(status)
+  const manualStepModeRef = useRef(manualStepMode)
+  const wasDisconnectedRef = useRef(false)
+
+  const { isOnline, syncState, markSynced } = useStandConnection({ channelStatus })
 
   useEffect(() => {
     measureRef.current = currentMeasure
@@ -253,6 +286,26 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
   useEffect(() => {
     totalMeasuresRef.current = totalMeasures
   }, [totalMeasures])
+
+  useEffect(() => {
+    isHoldingFermataRef.current = isHoldingFermata
+  }, [isHoldingFermata])
+
+  useEffect(() => {
+    rehearsalMarksRef.current = rehearsalMarks
+  }, [rehearsalMarks])
+
+  useEffect(() => {
+    tempoBpmRef.current = tempoBpm
+  }, [tempoBpm])
+
+  useEffect(() => {
+    statusRef.current = status
+  }, [status])
+
+  useEffect(() => {
+    manualStepModeRef.current = manualStepMode
+  }, [manualStepMode])
 
   const isDirector = Boolean(sessionInfo && userId && sessionInfo.directorUserId === userId)
   useEffect(() => {
@@ -365,8 +418,12 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
   }
 
   const applyPlayback = (next: PlaybackPayload) => {
-    setPlayback(next)
-    if (next.status === 'playing' && next.playbackStartedAt) {
+    const holdingFermata = Boolean(next.fermataHold)
+    isHoldingFermataRef.current = holdingFermata
+    measureRef.current = next.currentMeasure
+    setPlayback({ ...next, fermataHold: holdingFermata })
+
+    if (next.status === 'playing' && next.playbackStartedAt && !holdingFermata) {
       const parsed = Date.parse(next.playbackStartedAt)
       anchorRef.current = {
         atMs: Number.isNaN(parsed) ? Date.now() : parsed,
@@ -464,9 +521,13 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
 
     const joinAndLoad = async () => {
       try {
-        const { data: authData } = await supabase.auth.getUser()
+        const { data: authData, error: authError } = await supabase.auth.getUser()
         const user = authData.user
         if (!user) {
+          const isOfflineNow = typeof navigator !== 'undefined' && !navigator.onLine
+          if (isOfflineNow || authError) {
+            throw new Error(authError?.message || 'offline')
+          }
           setNeedsAuth(true)
           window.location.replace(
             `/${locale}/login?next=${encodeURIComponent(`/${locale}/session/${code}`)}&reason=auth_required`
@@ -555,7 +616,7 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
         setTotalMeasures(maxMeasures)
         totalMeasuresRef.current = maxMeasures
 
-        setSessionInfo({
+        const nextSessionInfo = {
           id: sessionRow.id,
           workVersionId: sessionRow.work_version_id,
           directorUserId: sessionRow.director_user_id,
@@ -564,7 +625,8 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
           subtitle: version?.version_name || '',
           keySignature: work?.key_signature || null,
           timeSignature: effectiveTimeSignature,
-        })
+        }
+        setSessionInfo(nextSessionInfo)
 
         applyPlayback({
           status: sessionRow.status as PlaybackStatus,
@@ -576,6 +638,8 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
         // Procesar páginas e imágenes reales si existen
         const processedPages: ScorePageData[] = []
         const loadedSystems: ScoreSystemData[] = []
+        let resolvedXmlUrl: string | null = null
+        let fetchedXmlText: string | null = null
 
         if (xmlScoreRecord?.file_path) {
           let xmlUrl: string | null = null
@@ -614,8 +678,25 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
             xmlUrl = pub?.publicUrl ?? null
           }
           if (xmlUrl) {
+            resolvedXmlUrl = xmlUrl
             setMusicXmlUrl(xmlUrl)
             setScoreViewMode('digital')
+            // Capturar texto MusicXML plano para resiliencia offline en IndexedDB
+            const lowerXmlPath = xmlScoreRecord.file_path.toLowerCase()
+            if (!lowerXmlPath.endsWith('.mxl')) {
+              try {
+                const xmlResp = await fetch(xmlUrl)
+                if (xmlResp.ok) {
+                  const text = await xmlResp.text()
+                  if (text.includes('<score-partwise') || text.includes('<?xml')) {
+                    fetchedXmlText = text
+                    if (!cancelled) setMusicXmlText(text)
+                  }
+                }
+              } catch {
+                /* best effort: OSMD aún puede usar musicXmlUrl si hay red */
+              }
+            }
           }
         }
 
@@ -829,8 +910,60 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
           }
         }
 
+        // Persistir partitura en caché local IndexedDB para resiliencia offline en escenario
+        void saveCachedSessionScore(code, {
+          sessionInfo: nextSessionInfo,
+          scorePages: processedPages,
+          scoreSystems: finalSystems,
+          musicXmlUrl: resolvedXmlUrl,
+          musicXml: fetchedXmlText,
+          totalMeasures: maxMeasures,
+          timeSignature: effectiveTimeSignature,
+          tempoBpm: sessionRow.tempo_bpm || 120,
+          cachedAt: Date.now(),
+        })
+
+        markSynced()
         setPhase('ready')
       } catch (e: any) {
+        if (cancelled) return
+        // Si falla la red, intentar recuperar la partitura desde IndexedDB sin bloquear al músico
+        const cached = await loadCachedSessionScore(code)
+        if (!cancelled && cached) {
+          sessionIdRef.current = cached.sessionInfo.id
+          setSessionInfo(cached.sessionInfo)
+          setTimeSignature(cached.timeSignature || '4/4')
+          setTotalMeasures(cached.totalMeasures)
+          totalMeasuresRef.current = cached.totalMeasures
+          if (cached.scorePages.length > 0) {
+            setScorePages(cached.scorePages)
+          }
+          if (cached.scoreSystems.length > 0) {
+            setScoreSystems(cached.scoreSystems)
+            scoreSystemsRef.current = cached.scoreSystems
+            const available = Array.from(new Set(cached.scoreSystems.map((s) => s.instrument))).filter(Boolean)
+            const chosenInst = available.includes(selectedInstRef.current)
+              ? selectedInstRef.current
+              : (available[0] || 'Piano')
+            setSelectedInst(chosenInst)
+            selectedInstRef.current = chosenInst
+          }
+          if (cached.musicXml) {
+            setMusicXmlText(cached.musicXml)
+            setScoreViewMode('digital')
+          } else if (cached.musicXmlUrl) {
+            setMusicXmlUrl(cached.musicXmlUrl)
+            setScoreViewMode('digital')
+          }
+          applyPlayback({
+            status: 'paused',
+            tempoBpm: cached.tempoBpm || 120,
+            currentMeasure: 1,
+            playbackStartedAt: null,
+          })
+          setPhase('ready')
+          return
+        }
         if (!cancelled) {
           setLoadError(e?.message || t('unexpectedJoinError'))
           setPhase('error')
@@ -847,49 +980,158 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
         void supabase.rpc('leave_session', { p_session_id: sessionId })
         clearSession()
       }
+      setHoldingFermata(false)
+      resetRehearsalMarks()
       sessionIdRef.current = null
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [code])
 
-  // 2) Canal Realtime: broadcast de playback + presencia de la orquesta
+  // 2) Canal Realtime: broadcast de playback + marcadores + presencia de la orquesta
   useEffect(() => {
     if (phase !== 'ready') return
 
     const channel = supabase.channel(`session:${code}`)
     channelRef.current = channel
 
+    const sanitizeMarks = (raw: unknown): RehearsalMark[] => {
+      if (!Array.isArray(raw)) return []
+      return raw
+        .filter(
+          (item): item is RehearsalMark =>
+            Boolean(item) &&
+            typeof item === 'object' &&
+            typeof (item as RehearsalMark).id === 'string' &&
+            typeof (item as RehearsalMark).label === 'string' &&
+            typeof (item as RehearsalMark).measure === 'number' &&
+            Number.isFinite((item as RehearsalMark).measure) &&
+            (item as RehearsalMark).measure >= 1
+        )
+        .map((item) => ({
+          id: item.id,
+          label: item.label.trim().slice(0, 24),
+          measure: Math.floor(item.measure),
+        }))
+    }
+
+    const syncDirectorStateToLateJoiners = () => {
+      if (!isDirectorRef.current) return
+      if (rehearsalMarksRef.current.length > 0) {
+        void channel.send({
+          type: 'broadcast',
+          event: 'rehearsal_marks_sync',
+          payload: { marks: rehearsalMarksRef.current } satisfies RehearsalMarksPayload,
+        })
+      }
+      if (isHoldingFermataRef.current) {
+        void channel.send({
+          type: 'broadcast',
+          event: 'playback_sync',
+          payload: {
+            status: statusRef.current,
+            tempoBpm: tempoBpmRef.current,
+            currentMeasure: measureRef.current,
+            playbackStartedAt: null,
+            fermataHold: true,
+          } satisfies PlaybackPayload,
+        })
+      }
+    }
+
     channel
       .on('broadcast', { event: 'playback_sync' }, ({ payload }) => {
+        markSynced()
         applyPlayback(payload as PlaybackPayload)
       })
+      .on('broadcast', { event: 'rehearsal_marks_sync' }, ({ payload }) => {
+        markSynced()
+        const parsed = sanitizeMarks((payload as RehearsalMarksPayload | undefined)?.marks)
+        rehearsalMarksRef.current = parsed
+        setRehearsalMarks(parsed)
+      })
+      .on('broadcast', { event: 'rehearsal_marks_request' }, () => {
+        syncDirectorStateToLateJoiners()
+      })
       .on('broadcast', { event: 'stand_assignment' }, ({ payload }: any) => {
+        markSynced()
         if (payload?.targetUserId && payload.targetUserId === userId) {
           handleInstrumentChange(payload.newInstrument)
           setNotification(t('standAssignedByDirector', { instrument: payload.newInstrument }))
         }
       })
       .on('presence', { event: 'sync' }, () => {
+        markSynced()
         const state = channel.presenceState() as Record<string, PresenceInfo[]>
         setConnectedUsers(Object.values(state).flat())
       })
+      .on('presence', { event: 'join' }, () => {
+        syncDirectorStateToLateJoiners()
+      })
       .subscribe(async (subStatus) => {
+        setChannelStatus(subStatus)
         if (subStatus === 'SUBSCRIBED') {
+          markSynced()
+          const isDir = userId === sessionInfo?.directorUserId
           await channel.track({
-            user: userId === sessionInfo?.directorUserId ? 'director' : 'performer',
+            user: isDir ? 'director' : 'performer',
             userId: userId || undefined,
             instrument: selectedInstrument,
             joined_at: new Date().toISOString(),
           })
+          if (!isDir) {
+            await channel.send({
+              type: 'broadcast',
+              event: 'rehearsal_marks_request',
+              payload: { requesterId: userId || null },
+            })
+          }
         }
       })
 
     return () => {
       channelRef.current = null
+      setChannelStatus(null)
       supabase.removeChannel(channel)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phase, code, userId])
+
+  // 2b) Auto re-sincronización silenciosa al recuperar red/canal tras corte en escenario
+  useEffect(() => {
+    if (syncState !== 'synced') {
+      wasDisconnectedRef.current = true
+      return
+    }
+    if (phase !== 'ready' || !isOnline || channelStatus !== 'SUBSCRIBED' || !wasDisconnectedRef.current) {
+      return
+    }
+    wasDisconnectedRef.current = false
+    let active = true
+    const resyncFromDatabase = async () => {
+      try {
+        const { data } = await supabase
+          .from('sessions')
+          .select('status, tempo_bpm, current_measure, playback_started_at')
+          .eq('room_code', code)
+          .maybeSingle()
+        if (!active || !data) return
+        applyPlayback({
+          status: data.status as PlaybackStatus,
+          tempoBpm: data.tempo_bpm,
+          currentMeasure: data.current_measure,
+          playbackStartedAt: data.playback_started_at,
+        })
+        markSynced()
+      } catch {
+        /* fallback silencioso: el atril mantiene lectura local sin interrupciones */
+      }
+    }
+    void resyncFromDatabase()
+    return () => {
+      active = false
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [syncState, isOnline, channelStatus, phase, code])
 
   // Re-track al cambiar de instrumento (sin re-suscribir el canal)
   useEffect(() => {
@@ -970,6 +1212,20 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phase, timeSignatureBeats, tempoBpm, broadcastPlayback])
 
+  const handleUpdateRehearsalMarks = useCallback(
+    (nextMarks: RehearsalMark[]) => {
+      if (!isDirectorRef.current) return
+      rehearsalMarksRef.current = nextMarks
+      setRehearsalMarks(nextMarks)
+      void channelRef.current?.send({
+        type: 'broadcast',
+        event: 'rehearsal_marks_sync',
+        payload: { marks: nextMarks } satisfies RehearsalMarksPayload,
+      })
+    },
+    [setRehearsalMarks]
+  )
+
   const handlePlay = () => {
     if (!isDirector) return
     const targetMeasure =
@@ -981,6 +1237,7 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
       tempoBpm,
       currentMeasure: targetMeasure,
       playbackStartedAt: new Date().toISOString(),
+      fermataHold: false,
     })
   }
 
@@ -991,6 +1248,7 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
       tempoBpm,
       currentMeasure: measureFromAnchor() ?? currentMeasure,
       playbackStartedAt: null,
+      fermataHold: false,
     })
   }
 
@@ -1005,12 +1263,49 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
     if (firstSys?.pageNumber) {
       setActivePageNumber(firstSys.pageNumber)
     }
-    void broadcastPlayback({ status: 'stopped', tempoBpm, currentMeasure: 1, playbackStartedAt: null })
+    void broadcastPlayback({
+      status: 'stopped',
+      tempoBpm,
+      currentMeasure: 1,
+      playbackStartedAt: null,
+      fermataHold: false,
+    })
+  }
+
+  const handleToggleFermata = () => {
+    if (!isDirectorRef.current) return
+    if (!isHoldingFermataRef.current) {
+      // Activa Calderón / Hold: congela en el compás actual sin ocultar el highlight
+      const frozenMeasure = measureFromAnchor() ?? measureRef.current
+      anchorRef.current = null
+      const holdStatus: PlaybackStatus =
+        statusRef.current === 'stopped' || statusRef.current === 'ended'
+          ? 'paused'
+          : statusRef.current
+      void broadcastPlayback({
+        status: holdStatus,
+        tempoBpm: tempoBpmRef.current,
+        currentMeasure: frozenMeasure,
+        playbackStartedAt: null,
+        fermataHold: true,
+      })
+    } else {
+      // Libera Calderón / Hold: reanuda exactamente desde ese compás sin drift
+      const resumeMeasure = measureRef.current
+      void broadcastPlayback({
+        status: 'playing',
+        tempoBpm: tempoBpmRef.current,
+        currentMeasure: resumeMeasure,
+        playbackStartedAt: new Date().toISOString(),
+        fermataHold: false,
+      })
+    }
   }
 
   const handleSeek = (targetMeasure: number) => {
-    if (!isDirector) return
-    const bounded = Math.max(1, totalMeasures ? Math.min(targetMeasure, totalMeasures) : targetMeasure)
+    if (!isDirectorRef.current) return
+    const maxM = totalMeasuresRef.current
+    const bounded = Math.max(1, maxM ? Math.min(targetMeasure, maxM) : targetMeasure)
     const idx = findSystemIndex(bounded, selectedInstRef.current)
     if (idx !== -1) {
       systemIndexRef.current = idx
@@ -1020,35 +1315,94 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
         setActivePageNumber(sys.pageNumber)
       }
     }
+    const holding = isHoldingFermataRef.current
+    const currentStatus = statusRef.current
     void broadcastPlayback({
-      status,
-      tempoBpm,
+      status: currentStatus,
+      tempoBpm: tempoBpmRef.current,
       currentMeasure: bounded,
-      playbackStartedAt: status === 'playing' ? new Date().toISOString() : null,
+      playbackStartedAt: currentStatus === 'playing' && !holding ? new Date().toISOString() : null,
+      fermataHold: holding,
     })
+  }
+
+  const handleManualStep = (direction: 1 | -1) => {
+    if (!isDirectorRef.current) return
+    const currentM = measureFromAnchor() ?? measureRef.current
+
+    if (manualStepModeRef.current === 'measure') {
+      handleSeek(Math.max(1, currentM + direction))
+      return
+    }
+
+    // Avance o retroceso por sistema completo del instrumento activo
+    const allSystems = scoreSystemsRef.current
+    const instSystems = allSystems.filter((s) =>
+      instrumentsMatch(s.instrument, selectedInstRef.current)
+    )
+    const source = instSystems.length > 0 ? instSystems : allSystems
+    const byMeasureStart = new Map<number, ScoreSystemData>()
+    for (const sys of source) {
+      if (!byMeasureStart.has(sys.measureStart)) {
+        byMeasureStart.set(sys.measureStart, sys)
+      }
+    }
+    const ordered = Array.from(byMeasureStart.values()).sort(
+      (a, b) => a.measureStart - b.measureStart
+    )
+
+    if (ordered.length === 0) {
+      handleSeek(Math.max(1, currentM + direction))
+      return
+    }
+
+    let curSysIdx = ordered.findIndex(
+      (s) => currentM >= s.measureStart && currentM < s.measureStart + s.measureCount
+    )
+    if (curSysIdx === -1) {
+      curSysIdx = ordered.reduce((acc, s, idx) => (s.measureStart <= currentM ? idx : acc), 0)
+    }
+
+    if (direction > 0) {
+      const nextIdx = Math.min(ordered.length - 1, curSysIdx + 1)
+      const target = nextIdx === curSysIdx ? currentM : ordered[nextIdx].measureStart
+      handleSeek(target)
+    } else {
+      const prevIdx = Math.max(0, curSysIdx - 1)
+      handleSeek(ordered[prevIdx].measureStart)
+    }
   }
 
   const handleTempoChange = (newTempo: number) => {
-    if (!isDirector) return
+    if (!isDirectorRef.current) return
+    const clampedTempo = Math.min(260, Math.max(30, Math.round(newTempo)))
+    const holding = isHoldingFermataRef.current
+    const currentStatus = statusRef.current
     // Re-anclaje desde el compás actual: no reinicia la obra ni acumula drift
     void broadcastPlayback({
-      status,
-      tempoBpm: newTempo,
-      currentMeasure: measureFromAnchor() ?? currentMeasure,
-      playbackStartedAt: status === 'playing' ? new Date().toISOString() : null,
+      status: currentStatus,
+      tempoBpm: clampedTempo,
+      currentMeasure: measureFromAnchor() ?? measureRef.current,
+      playbackStartedAt: currentStatus === 'playing' && !holding ? new Date().toISOString() : null,
+      fermataHold: holding,
     })
   }
 
-  // Soporte para pedales Bluetooth y atajos de teclado (PageDown / PageUp / Espacio)
+  // Soporte para pedales Bluetooth (PageFlip / AirTurn) y atajos de teclado (PageDown / PageUp / Espacio / H)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement)?.tagName?.toLowerCase()
-      if (tag === 'input' || tag === 'textarea' || tag === 'select') return
+      const target = e.target as HTMLElement | null
+      const tag = target?.tagName?.toLowerCase()
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable) {
+        return
+      }
+      if (showInviteModal || showStandManager) return
+      if (typeof document !== 'undefined' && document.querySelector('dialog[open]')) return
 
       if (e.key === 'PageDown' || e.key === 'ArrowRight') {
         e.preventDefault()
         if (isDirectorRef.current && syncMode === 'manual') {
-          handleSeek((measureFromAnchor() ?? measureRef.current) + 1)
+          handleManualStep(1)
         } else {
           setActivePageNumber((prev) => {
             const maxPage = scorePages.length > 0 ? scorePages.length : 1
@@ -1058,7 +1412,7 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
       } else if (e.key === 'PageUp' || e.key === 'ArrowLeft') {
         e.preventDefault()
         if (isDirectorRef.current && syncMode === 'manual') {
-          handleSeek(Math.max(1, (measureFromAnchor() ?? measureRef.current) - 1))
+          handleManualStep(-1)
         } else {
           setActivePageNumber((prev) => Math.max(1, prev - 1))
         }
@@ -1066,11 +1420,18 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
         e.preventDefault()
         if (isDirectorRef.current) {
           if (syncMode === 'manual') {
-            handleSeek((measureFromAnchor() ?? measureRef.current) + 1)
+            handleManualStep(1)
+          } else if (isHoldingFermataRef.current) {
+            handleToggleFermata()
           } else {
             if (status === 'playing') handlePause()
             else handlePlay()
           }
+        }
+      } else if ((e.key === 'h' || e.key === 'H') && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (isDirectorRef.current) {
+          e.preventDefault()
+          handleToggleFermata()
         }
       }
     }
@@ -1078,7 +1439,7 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [syncMode, scorePages.length, status])
+  }, [syncMode, manualStepMode, scorePages.length, status, showInviteModal, showStandManager])
 
   if (phase === 'loading') {
     return (
@@ -1140,6 +1501,16 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
               <span className="px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-400 text-xs font-mono font-bold border border-amber-500/30">
                 {t('roomBadge', { code: code.toUpperCase() })}
               </span>
+              <button
+                type="button"
+                onClick={() => setShowInviteModal(true)}
+                aria-label={t('inviteQrAria')}
+                title={t('inviteQrTitle')}
+                className="h-8 px-2.5 rounded-full bg-slate-800 hover:bg-slate-700 border border-slate-700 hover:border-amber-500/50 text-amber-300 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer touch-manipulation"
+              >
+                <QrCodeIcon className="w-3.5 h-3.5 text-amber-400 shrink-0" aria-hidden="true" />
+                <span className="hidden sm:inline">{t('inviteQrBtn')}</span>
+              </button>
               {isDirector && (
                 <span className="px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 text-xs font-semibold border border-slate-700">
                   {t('directorBadge')}
@@ -1213,7 +1584,7 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
           </div>
 
           {/* Discrete Measure Indicator Selector (solo en modo Facsímil; OSMD usa su cursor nativo) */}
-          {!(Boolean(musicXmlUrl) && (scoreViewMode === 'digital' || scorePages.length === 0)) && (
+          {!(Boolean(musicXmlUrl || musicXmlText) && (scoreViewMode === 'digital' || scorePages.length === 0)) && (
             <div className="hidden lg:flex items-center gap-1 bg-slate-950 px-2 py-1 rounded-xl border border-slate-800 text-xs">
               <span className="text-[10px] text-slate-400">{t('indicatorLabel')}</span>
               <select
@@ -1278,17 +1649,61 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
             </button>
           )}
 
-          {/* Status Indicator, Language Switcher & Instrument Picker */}
+          {/* Status Indicator, Stand Connectivity Pill, Language Switcher & Instrument Picker */}
           <div className="flex items-center gap-2">
+            {syncState !== 'synced' && (
+              <div
+                role="status"
+                aria-live="polite"
+                title={
+                  syncState === 'offline_local'
+                    ? t('offlineLocalTooltip')
+                    : t('reconnectingTooltip')
+                }
+                className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-semibold ${
+                  syncState === 'offline_local'
+                    ? 'bg-rose-950/60 border-rose-500/40 text-rose-200'
+                    : 'bg-amber-950/50 border-amber-500/40 text-amber-300'
+                }`}
+              >
+                {syncState === 'offline_local' ? (
+                  <WifiOff className="w-3.5 h-3.5 text-rose-400 shrink-0" aria-hidden="true" />
+                ) : (
+                  <RefreshCw className="w-3.5 h-3.5 text-amber-400 animate-spin shrink-0" aria-hidden="true" />
+                )}
+                <span className="hidden md:inline whitespace-nowrap">
+                  {syncState === 'offline_local'
+                    ? t('offlineLocalBadge')
+                    : t('reconnectingBadge')}
+                </span>
+              </div>
+            )}
+
             <LanguageSwitcher compact />
 
-            <div className="flex items-center gap-1.5 bg-slate-950 px-2.5 py-1.5 rounded-xl border border-slate-800 text-xs">
-              <Radio
-                className={`w-3.5 h-3.5 ${status === 'playing' ? 'text-amber-400 animate-pulse' : 'text-slate-500'}`}
-                aria-hidden="true"
-              />
-              <span className="font-semibold text-slate-300 hidden sm:inline">
-                {t(`status.${status}`)}
+            <div
+              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs transition-colors ${
+                isHoldingFermata
+                  ? 'bg-amber-500/20 border-amber-400/60 text-amber-300'
+                  : 'bg-slate-950 border-slate-800'
+              }`}
+            >
+              {isHoldingFermata ? (
+                <span className="text-sm leading-none text-amber-300 animate-pulse" aria-hidden="true">
+                  𝄐
+                </span>
+              ) : (
+                <Radio
+                  className={`w-3.5 h-3.5 ${status === 'playing' ? 'text-amber-400 animate-pulse' : 'text-slate-500'}`}
+                  aria-hidden="true"
+                />
+              )}
+              <span
+                className={`font-semibold hidden sm:inline ${
+                  isHoldingFermata ? 'text-amber-200' : 'text-slate-300'
+                }`}
+              >
+                {isHoldingFermata ? t('fermataShort') : t(`status.${status}`)}
               </span>
             </div>
 
@@ -1308,9 +1723,38 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
         </div>
       </header>
 
+      {/* Rehearsal Marks Navigation & Sync Bar */}
+      <RehearsalMarksBar
+        marks={rehearsalMarks}
+        currentMeasure={currentMeasure}
+        totalMeasures={totalMeasures}
+        isDirector={isDirector}
+        locale={locale}
+        onJumpToMeasure={handleSeek}
+        onUpdateMarks={handleUpdateRehearsalMarks}
+      />
+
       {/* Main Music Sheet Stand View */}
       <div className="flex-1 relative min-h-0 bg-slate-950 p-2 sm:p-4 flex items-center justify-center overflow-hidden">
         <div className="max-w-4xl w-full h-full bg-slate-900/90 border border-slate-800 rounded-2xl relative p-2 sm:p-4 shadow-2xl flex flex-col overflow-hidden">
+          {/* Indicador escénico de Calderón / Fermata (visible en todos los atriles sin ocultar el highlight) */}
+          {isHoldingFermata && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2.5 rounded-full border border-amber-400/70 bg-slate-950/90 px-4 py-1.5 shadow-2xl shadow-amber-500/20 backdrop-blur-md"
+            >
+              <span className="text-lg leading-none text-amber-400 animate-pulse" aria-hidden="true">
+                𝄐
+              </span>
+              <span className="text-xs sm:text-sm font-bold tracking-wide text-amber-300 whitespace-nowrap">
+                {t('fermataBanner')}
+              </span>
+              <span className="rounded-md bg-amber-500/20 px-1.5 py-0.5 font-mono text-[11px] font-bold text-amber-200 border border-amber-400/30">
+                {`${tSheet('measurePrefix')}${currentMeasure}`}
+              </span>
+            </div>
+          )}
           <MusicScoreSheet
             title={sessionInfo?.title || t('scoreFallbackTitle')}
             composer={sessionInfo?.composer || ''}
@@ -1329,6 +1773,7 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
             onViewModeChange={setScoreViewMode}
             deviceLayout={deviceLayout}
             measureIndicatorStyle={indicatorStyle}
+            musicXml={musicXmlText}
             musicXmlUrl={musicXmlUrl}
             labels={{
               facsimile: tSheet('facsimile'),
@@ -1368,15 +1813,15 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
       </div>
 
       {/* Bottom Control Toolbar */}
-      <footer className="h-16 sm:h-20 shrink-0 border-t border-slate-800 bg-slate-900/95 backdrop-blur-md px-3 sm:px-8 flex items-center justify-between z-20">
+      <footer className="min-h-16 sm:min-h-20 shrink-0 border-t border-slate-800 bg-slate-900/95 backdrop-blur-md px-3 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2 sm:gap-3 z-20">
         {/* Sync Mode Toggle for Director */}
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2">
           {isDirector ? (
             <div className="flex items-center gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 text-xs">
               <button
                 type="button"
                 onClick={() => setSyncMode('metronome')}
-                className={`px-2.5 py-1 rounded-lg transition-colors flex items-center gap-1 font-semibold ${
+                className={`min-h-10 px-2.5 py-1 rounded-lg transition-colors flex items-center gap-1 font-semibold cursor-pointer touch-manipulation ${
                   syncMode === 'metronome'
                     ? 'bg-amber-500 text-slate-950 font-bold'
                     : 'text-slate-400 hover:text-slate-200'
@@ -1389,9 +1834,9 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
                 type="button"
                 onClick={() => {
                   setSyncMode('manual')
-                  if (status === 'playing') handlePause()
+                  if (status === 'playing' && !isHoldingFermata) handlePause()
                 }}
-                className={`px-2.5 py-1 rounded-lg transition-colors flex items-center gap-1 font-semibold ${
+                className={`min-h-10 px-2.5 py-1 rounded-lg transition-colors flex items-center gap-1 font-semibold cursor-pointer touch-manipulation ${
                   syncMode === 'manual'
                     ? 'bg-amber-500 text-slate-950 font-bold'
                     : 'text-slate-400 hover:text-slate-200'
@@ -1411,101 +1856,232 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
 
         {/* Playback Controls (Metronome vs Manual Mode) */}
         {syncMode === 'manual' && isDirector ? (
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2 sm:gap-2.5">
+            {/* Selector de unidad de paso para pedales Bluetooth (Compás vs Sistema) */}
+            <div
+              role="group"
+              aria-label={t('pedalStepGroupAria')}
+              className="flex items-center gap-0.5 bg-slate-950 p-1 rounded-xl border border-slate-800 text-xs"
+            >
+              <Footprints className="w-3.5 h-3.5 text-amber-400 mx-1.5 shrink-0" aria-hidden="true" />
+              <button
+                type="button"
+                onClick={() => setManualStepMode('measure')}
+                aria-pressed={manualStepMode === 'measure'}
+                className={`min-h-9 px-2.5 rounded-lg font-semibold transition-colors cursor-pointer touch-manipulation ${
+                  manualStepMode === 'measure'
+                    ? 'bg-amber-500 text-slate-950 font-bold'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {t('pedalStepMeasure')}
+              </button>
+              <button
+                type="button"
+                onClick={() => setManualStepMode('system')}
+                aria-pressed={manualStepMode === 'system'}
+                className={`min-h-9 px-2.5 rounded-lg font-semibold transition-colors cursor-pointer touch-manipulation ${
+                  manualStepMode === 'system'
+                    ? 'bg-amber-500 text-slate-950 font-bold'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {t('pedalStepSystem')}
+              </button>
+            </div>
+
             <button
-              onClick={() => handleSeek(Math.max(1, currentMeasure - 1))}
-              aria-label={t('prevMeasureAria')}
-              className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs border border-slate-700 transition-colors flex items-center gap-1"
+              type="button"
+              onClick={() => handleManualStep(-1)}
+              aria-label={
+                manualStepMode === 'system' ? t('prevSystemAria') : t('prevMeasureAria')
+              }
+              className="min-h-12 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs border border-slate-700 transition-colors flex items-center gap-1 cursor-pointer touch-manipulation"
             >
               <ChevronLeft className="w-4 h-4" />
-              <span>{t('prevMeasureBtn')}</span>
+              <span>
+                {manualStepMode === 'system' ? t('prevSystemBtn') : t('prevMeasureBtn')}
+              </span>
             </button>
-            <div className="px-3 py-1 bg-amber-500/20 border border-amber-500/40 rounded-xl text-center">
-              <span className="text-[10px] text-amber-300 block uppercase font-mono">{t('manualModeBadge')}</span>
-              <span className="text-sm font-bold text-amber-400 font-mono">{t('currentMeasureBadge', { measure: currentMeasure })}</span>
+
+            <div className="min-h-12 px-3 py-1 bg-amber-500/20 border border-amber-500/40 rounded-xl text-center flex flex-col justify-center">
+              <span className="text-[10px] text-amber-300 block uppercase font-mono">
+                {t('manualModeBadge')}
+              </span>
+              <span className="text-sm font-bold text-amber-400 font-mono">
+                {t('currentMeasureBadge', { measure: currentMeasure })}
+              </span>
             </div>
+
             <button
-              onClick={() => handleSeek(currentMeasure + 1)}
-              aria-label={t('nextMeasureAria')}
-              className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs shadow-lg shadow-amber-500/25 transition-all flex items-center gap-1"
+              type="button"
+              onClick={() => handleManualStep(1)}
+              aria-label={
+                manualStepMode === 'system' ? t('nextSystemAria') : t('nextMeasureAria')
+              }
+              className="min-h-12 px-4 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs shadow-lg shadow-amber-500/25 transition-all flex items-center gap-1 cursor-pointer touch-manipulation"
             >
-              <span>{t('nextMeasureBtn')}</span>
+              <span>
+                {manualStepMode === 'system' ? t('nextSystemBtn') : t('nextMeasureBtn')}
+              </span>
               <ChevronLeft className="w-4 h-4 rotate-180" />
+            </button>
+
+            {/* Botón Calderón / Hold en modo manual */}
+            <button
+              type="button"
+              onClick={handleToggleFermata}
+              aria-pressed={isHoldingFermata}
+              aria-label={
+                isHoldingFermata ? t('fermataReleaseAria') : t('fermataHoldAria')
+              }
+              title={t('fermataTooltip')}
+              className={`min-h-12 px-3 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer touch-manipulation ${
+                isHoldingFermata
+                  ? 'bg-amber-500 text-slate-950 border-amber-300 ring-2 ring-amber-300/60 shadow-lg shadow-amber-500/30'
+                  : 'bg-slate-800 hover:bg-slate-700 text-amber-300 border-slate-700 hover:border-amber-500/50'
+              }`}
+            >
+              <span className="text-base leading-none" aria-hidden="true">
+                𝄐
+              </span>
+              <span className="hidden lg:inline">
+                {isHoldingFermata ? t('fermataResumeBtn') : t('fermataHoldBtn')}
+              </span>
+              <kbd
+                className={`hidden xl:inline-block px-1 py-0.2 rounded text-[10px] font-mono border ${
+                  isHoldingFermata
+                    ? 'bg-slate-950/20 border-slate-950/30 text-slate-950'
+                    : 'bg-slate-950/80 border-slate-700 text-slate-400'
+                }`}
+              >
+                H
+              </kbd>
             </button>
           </div>
         ) : (
-          <div className="flex items-center gap-3 sm:gap-4">
+          <div className="flex items-center gap-2 sm:gap-3">
             <button
+              type="button"
               onClick={() => handleSeek((measureFromAnchor() ?? currentMeasure) - 4)}
               disabled={!isDirector}
               aria-label={t('rewind4Aria')}
-              className="p-2 sm:p-2.5 rounded-xl text-slate-400 hover:text-slate-100 hover:bg-slate-800 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+              className="min-h-12 min-w-12 rounded-xl text-slate-400 hover:text-slate-100 hover:bg-slate-800 transition-colors flex items-center justify-center disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer touch-manipulation"
             >
-              <Rewind className="w-4 h-4 sm:w-5 sm:h-5" />
+              <Rewind className="w-5 h-5" />
             </button>
 
-            {status === 'playing' ? (
+            {status === 'playing' && !isHoldingFermata ? (
               <button
+                type="button"
                 onClick={handlePause}
                 disabled={!isDirector}
                 aria-label={t('pauseAria')}
-                className="w-10 h-10 sm:w-12 sm:h-12 rounded-full bg-amber-500 text-slate-950 flex items-center justify-center shadow-lg shadow-amber-500/25 hover:bg-amber-400 transition-all disabled:opacity-50"
+                className="w-12 h-12 rounded-full bg-amber-500 text-slate-950 flex items-center justify-center shadow-lg shadow-amber-500/25 hover:bg-amber-400 transition-all disabled:opacity-50 cursor-pointer touch-manipulation"
               >
-                <Pause className="w-5 h-5 sm:w-6 sm:h-6 fill-current" />
+                <Pause className="w-6 h-6 fill-current" />
               </button>
             ) : (
               <button
+                type="button"
                 onClick={handlePlay}
                 disabled={!isDirector}
                 aria-label={t('playAria')}
-                className="w-10 h-10 sm:w-12 sm:h-12 rounded-full bg-amber-500 text-slate-950 flex items-center justify-center shadow-lg shadow-amber-500/25 hover:bg-amber-400 transition-all disabled:opacity-50"
+                className="w-12 h-12 rounded-full bg-amber-500 text-slate-950 flex items-center justify-center shadow-lg shadow-amber-500/25 hover:bg-amber-400 transition-all disabled:opacity-50 cursor-pointer touch-manipulation"
               >
-                <Play className="w-5 h-5 sm:w-6 sm:h-6 fill-current ml-0.5" />
+                <Play className="w-6 h-6 fill-current ml-0.5" />
+              </button>
+            )}
+
+            {/* Botón Calderón / Hold táctil (>= 48px) con atajo H para el Director */}
+            {isDirector && (
+              <button
+                type="button"
+                onClick={handleToggleFermata}
+                aria-pressed={isHoldingFermata}
+                aria-label={
+                  isHoldingFermata ? t('fermataReleaseAria') : t('fermataHoldAria')
+                }
+                title={t('fermataTooltip')}
+                className={`min-h-12 px-3.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer touch-manipulation active:scale-95 ${
+                  isHoldingFermata
+                    ? 'bg-amber-500 text-slate-950 border-amber-300 ring-2 ring-amber-300/60 shadow-lg shadow-amber-500/35'
+                    : 'bg-slate-800/90 hover:bg-slate-700 text-amber-300 border-slate-700 hover:border-amber-500/50'
+                }`}
+              >
+                <span className="text-base leading-none" aria-hidden="true">
+                  𝄐
+                </span>
+                <span>
+                  {isHoldingFermata ? t('fermataResumeBtn') : t('fermataHoldBtn')}
+                </span>
+                <kbd
+                  className={`hidden md:inline-block px-1 py-0.2 rounded text-[10px] font-mono border ${
+                    isHoldingFermata
+                      ? 'bg-slate-950/20 border-slate-950/30 text-slate-950'
+                      : 'bg-slate-950/80 border-slate-700 text-slate-400'
+                  }`}
+                >
+                  H
+                </kbd>
               </button>
             )}
 
             <button
+              type="button"
               onClick={handleStop}
               disabled={!isDirector}
               aria-label={t('stopAria')}
-              className="p-2 sm:p-2.5 rounded-xl text-slate-400 hover:text-red-400 hover:bg-slate-800 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+              className="min-h-12 min-w-12 rounded-xl text-slate-400 hover:text-red-400 hover:bg-slate-800 transition-colors flex items-center justify-center disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer touch-manipulation"
             >
-              <Square className="w-4 h-4 sm:w-5 sm:h-5" />
+              <Square className="w-5 h-5" />
             </button>
 
             <button
+              type="button"
               onClick={() => handleSeek((measureFromAnchor() ?? currentMeasure) + 4)}
               disabled={!isDirector}
               aria-label={t('forward4Aria')}
-              className="p-2 sm:p-2.5 rounded-xl text-slate-400 hover:text-slate-100 hover:bg-slate-800 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+              className="min-h-12 min-w-12 rounded-xl text-slate-400 hover:text-slate-100 hover:bg-slate-800 transition-colors flex items-center justify-center disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer touch-manipulation"
             >
-              <FastForward className="w-4 h-4 sm:w-5 sm:h-5" />
+              <FastForward className="w-5 h-5" />
             </button>
           </div>
         )}
 
-        {/* Live Tempo Controls */}
-        <div className="flex items-center gap-2 sm:gap-3">
-          <span className="hidden sm:inline text-xs font-semibold text-slate-400 uppercase tracking-wider">
+        {/* Live Tempo Controls + Director Tap Tempo */}
+        <div className="flex items-center gap-2">
+          {isDirector && (
+            <DirectorTapTempo
+              locale={locale}
+              currentBpm={tempoBpm}
+              disabled={!isDirector}
+              enableShortcut={!showInviteModal && !showStandManager}
+              onTempoDetected={handleTempoChange}
+            />
+          )}
+          <span className="hidden xl:inline text-xs font-semibold text-slate-400 uppercase tracking-wider">
             {t('tempoLabel')}
           </span>
-          <div className="flex items-center gap-1 bg-slate-950 border border-slate-800 rounded-xl p-1">
+          <div className="flex items-center gap-1 bg-slate-950 border border-slate-800 rounded-xl p-1 min-h-12">
             <button
-              onClick={() => handleTempoChange(Math.max(40, tempoBpm - 5))}
+              type="button"
+              onClick={() => handleTempoChange(Math.max(30, tempoBpm - 5))}
               disabled={!isDirector}
               aria-label={t('decreaseTempoAria')}
-              className="w-6 h-6 sm:w-7 sm:h-7 rounded-lg text-slate-400 hover:text-amber-400 hover:bg-slate-900 transition-colors font-bold disabled:opacity-50"
+              className="w-9 h-9 rounded-lg text-slate-400 hover:text-amber-400 hover:bg-slate-900 transition-colors font-bold disabled:opacity-50 cursor-pointer touch-manipulation"
             >
               -
             </button>
-            <span className="w-9 sm:w-12 text-center font-mono text-xs sm:text-sm font-bold text-amber-400">
+            <span className="w-10 sm:w-12 text-center font-mono text-xs sm:text-sm font-bold text-amber-400">
               {tempoBpm}
             </span>
             <button
-              onClick={() => handleTempoChange(Math.min(240, tempoBpm + 5))}
+              type="button"
+              onClick={() => handleTempoChange(Math.min(260, tempoBpm + 5))}
               disabled={!isDirector}
               aria-label={t('increaseTempoAria')}
-              className="w-6 h-6 sm:w-7 sm:h-7 rounded-lg text-slate-400 hover:text-amber-400 hover:bg-slate-900 transition-colors font-bold disabled:opacity-50"
+              className="w-9 h-9 rounded-lg text-slate-400 hover:text-amber-400 hover:bg-slate-900 transition-colors font-bold disabled:opacity-50 cursor-pointer touch-manipulation"
             >
               +
             </button>
@@ -1513,6 +2089,16 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
           <span className="text-[10px] sm:text-xs text-slate-500">BPM</span>
         </div>
       </footer>
+
+      {/* Room Invite QR Modal */}
+      <RoomInviteQrModal
+        open={showInviteModal}
+        onClose={() => setShowInviteModal(false)}
+        roomCode={code}
+        locale={locale}
+        connectedCount={connectedUsers.length}
+        workTitle={sessionInfo?.title}
+      />
 
       {/* Stand Manager Modal (Punto 7) */}
       {showStandManager && (

@@ -25,6 +25,7 @@ import { createRoomForVersion, fetchAnyOwnedVersion } from '../../lib/rooms'
 import PWAInstallButton from '../components/PWAInstallButton'
 import PWAUpdateSettingsButton from '../components/PWAUpdateSettingsButton'
 import LanguageSwitcher from '../components/LanguageSwitcher'
+import LiveDemoSection from '../components/demo/LiveDemoSection'
 
 export default function HomePage({ params }: { params: Promise<{ locale: string }> }) {
   const { locale } = React.use(params)
@@ -140,7 +141,7 @@ export default function HomePage({ params }: { params: Promise<{ locale: string 
   }
 
   return (
-    <main className="relative min-h-screen bg-slate-950 flex flex-col items-center justify-center p-6 overflow-hidden">
+    <main className="relative min-h-screen bg-slate-950 flex flex-col items-center py-10 sm:py-14 px-6 overflow-hidden">
       {/* Background Glows */}
       <div className="absolute top-1/4 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[600px] h-[600px] bg-amber-500/10 blur-[140px] rounded-full pointer-events-none" />
       <div className="absolute bottom-10 right-10 w-[400px] h-[400px] bg-amber-600/5 blur-[120px] rounded-full pointer-events-none" />
@@ -271,6 +272,9 @@ export default function HomePage({ params }: { params: Promise<{ locale: string 
           </div>
         </Card>
       </div>
+
+      {/* Interactive Demo + B2B Value Section */}
+      <LiveDemoSection locale={locale} />
 
       {/* Navigation Footer */}
       <footer className="mt-16 flex flex-wrap items-center justify-center gap-6 text-sm text-slate-500">
