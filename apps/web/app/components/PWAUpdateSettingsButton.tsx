@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useState, useRef, useEffect, useSyncExternalStore } from 'react'
+import React, { useState, useRef, useEffect, useId, useSyncExternalStore } from 'react'
 import { RefreshCw, Bell, Zap, CheckCircle2, Smartphone, Wifi, WifiOff, X } from 'lucide-react'
 import { useTranslations } from 'next-intl'
 import {
@@ -19,9 +19,10 @@ type CheckState = 'idle' | 'checking' | 'upToDate' | 'found'
 
 export default function PWAUpdateSettingsButton({ className = '' }: { className?: string }) {
   const t = useTranslations('pwa')
+  const titleId = useId()
   const [open, setOpen] = useState(false)
   const [checkState, setCheckState] = useState<CheckState>('idle')
-  const containerRef = useRef<HTMLDivElement>(null)
+  const dialogRef = useRef<HTMLDialogElement>(null)
 
   const updateMode = useSyncExternalStore(
     subscribePwaUpdateMode,
@@ -35,23 +36,51 @@ export default function PWAUpdateSettingsButton({ className = '' }: { className?
   )
   const isOnline = useSyncExternalStore(subscribeOnline, getOnlineSnapshot, () => true)
 
+  // Light-dismiss fallback for browsers without native <dialog closedby="any"> support (e.g., Safari)
   useEffect(() => {
-    if (!open) return
-    const handleClickOutside = (e: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        setOpen(false)
+    const dialog = dialogRef.current
+    if (!dialog || typeof HTMLDialogElement === 'undefined') return
+    if ('closedBy' in HTMLDialogElement.prototype) return
+
+    const isOutside = (e: PointerEvent) => {
+      const r = dialog.getBoundingClientRect()
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom
+    }
+
+    let pressedOutside = false
+    const onPointerDown = (e: PointerEvent) => {
+      pressedOutside = isOutside(e)
+    }
+    const onPointerUp = (e: PointerEvent) => {
+      if (pressedOutside && isOutside(e)) {
+        dialog.close()
       }
+      pressedOutside = false
     }
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false)
-    }
-    document.addEventListener('mousedown', handleClickOutside)
-    document.addEventListener('keydown', handleKeyDown)
+
+    dialog.addEventListener('pointerdown', onPointerDown)
+    dialog.addEventListener('pointerup', onPointerUp)
     return () => {
-      document.removeEventListener('mousedown', handleClickOutside)
-      document.removeEventListener('keydown', handleKeyDown)
+      dialog.removeEventListener('pointerdown', onPointerDown)
+      dialog.removeEventListener('pointerup', onPointerUp)
     }
-  }, [open])
+  }, [])
+
+  const openDialog = () => {
+    const dialog = dialogRef.current
+    if (!dialog) return
+    if (!dialog.open) {
+      dialog.showModal()
+      setOpen(true)
+    }
+  }
+
+  const closeDialog = () => {
+    const dialog = dialogRef.current
+    if (dialog?.open) {
+      dialog.close()
+    }
+  }
 
   const handleSelectMode = (mode: PwaUpdateMode) => {
     setPwaUpdateMode(mode)
@@ -82,10 +111,10 @@ export default function PWAUpdateSettingsButton({ className = '' }: { className?
   }
 
   return (
-    <div ref={containerRef} className={`relative inline-block ${className}`}>
+    <div className={`inline-block ${className}`}>
       <button
         type="button"
-        onClick={() => setOpen((prev) => !prev)}
+        onClick={openDialog}
         aria-expanded={open}
         aria-haspopup="dialog"
         title={t('updateSettingsTitle')}
@@ -104,25 +133,29 @@ export default function PWAUpdateSettingsButton({ className = '' }: { className?
         </span>
       </button>
 
-      {open && (
-        <div
-          role="dialog"
-          aria-label={t('updateSettingsTitle')}
-          className="absolute right-0 sm:left-1/2 sm:-translate-x-1/2 mt-2.5 w-80 max-w-[calc(100vw-2rem)] rounded-2xl bg-slate-900/98 border border-slate-700/80 p-4 shadow-2xl shadow-black/80 backdrop-blur-xl ring-1 ring-white/10 z-50 text-left animate-in fade-in slide-in-from-top-2 duration-200"
-        >
-          <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-800">
-            <h3 className="text-sm font-semibold text-slate-100">
-              {t('updateSettingsTitle')}
-            </h3>
-            <button
-              type="button"
-              onClick={() => setOpen(false)}
-              aria-label={t('closeUpdateAria')}
-              className="rounded-lg p-1 text-slate-400 hover:text-slate-200 hover:bg-slate-800 transition-colors cursor-pointer"
-            >
-              <X className="h-4 w-4" aria-hidden="true" />
-            </button>
-          </div>
+      <dialog
+        ref={dialogRef}
+        aria-labelledby={titleId}
+        {...({ closedby: 'any' } as any)}
+        onClose={(e) => {
+          e.currentTarget.returnValue = ''
+          setOpen(false)
+        }}
+        className="m-auto w-[calc(100vw-2rem)] max-w-sm max-h-[calc(100dvh-2rem)] overflow-y-auto rounded-2xl bg-slate-900/98 border border-slate-700/80 p-4 shadow-2xl shadow-black/80 backdrop-blur-xl ring-1 ring-white/10 text-left text-slate-100"
+      >
+        <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-800">
+          <h1 id={titleId} className="text-sm font-semibold text-slate-100">
+            {t('updateSettingsTitle')}
+          </h1>
+          <button
+            type="button"
+            onClick={closeDialog}
+            aria-label={t('closeUpdateAria')}
+            className="rounded-lg p-1.5 text-slate-400 hover:text-slate-200 hover:bg-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500/70 transition-colors cursor-pointer"
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
 
           {/* Status pills */}
           <div className="mt-3 flex flex-wrap items-center gap-2 text-[11px]">
@@ -242,8 +275,7 @@ export default function PWAUpdateSettingsButton({ className = '' }: { className?
               </span>
             </button>
           </div>
-        </div>
-      )}
+      </dialog>
     </div>
   )
 }
