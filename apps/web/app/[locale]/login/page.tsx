@@ -1175,6 +1175,9 @@ export default function LoginPage({ params }: { params: Promise<{ locale: string
                     onChange={(e) => setPassword(e.target.value)}
                     leftIcon={<Lock className="w-4 h-4" />}
                     helperText={mode === 'register' ? t('passwordMinHelper') : undefined}
+                    showPasswordLabel={t('showPassword')}
+                    hidePasswordLabel={t('hidePassword')}
+                    passwordToggleWarning={t('passwordToggleWarning')}
                   />
 
                   <Button
