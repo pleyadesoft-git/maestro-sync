@@ -6,9 +6,14 @@ import { useRouter } from 'next/navigation'
 import { useTranslations } from 'next-intl'
 import { Button, Card, CardHeader, CardTitle, CardDescription, HighlightOverlay, Input, MusicScoreSheet } from '@music-flow/ui'
 import { createBrowserClient } from '@music-flow/supabase'
-import { processScoreFile, type ProcessedScoreOutput } from '@/lib/scoreProcessor'
+import { processScoreFile, processScoreImages, type ProcessedScoreOutput } from '@/lib/scoreProcessor'
+import { dataUrlToFile } from '@/lib/scoreImageOptimizer'
 import { CopyrightNotice } from '../../components/CopyrightNotice'
 import LanguageSwitcher from '../../components/LanguageSwitcher'
+import {
+  ScoreCameraScannerModal,
+  type ScannedScorePage,
+} from '../../components/upload/ScoreCameraScannerModal'
 import type { DetectedPage, ScoreAnalysisResult } from '@music-flow/score-analysis'
 import {
   Upload,
@@ -27,6 +32,8 @@ import {
   AlertTriangle,
   FileCode2,
   Wand2,
+  Camera,
+  Crop,
 } from 'lucide-react'
 
 const KEY_SIGNATURES = [
@@ -85,6 +92,7 @@ const STANDARD_INSTRUMENTS_BY_LOCALE: Record<'es' | 'en', string[]> = {
 export default function UploadPage({ params }: { params: Promise<{ locale: string }> }) {
   const { locale } = React.use(params)
   const t = useTranslations('uploadPage')
+  const tScanner = useTranslations('scoreScanner')
   const tKeys = useTranslations('keySignatures')
   const tSheet = useTranslations('scoreSheet')
   const tInst = useTranslations('instruments')
@@ -138,6 +146,14 @@ export default function UploadPage({ params }: { params: Promise<{ locale: strin
   const [uniformAppliedNotice, setUniformAppliedNotice] = useState<string | null>(null)
   const [currentUser, setCurrentUser] = useState<any | null>(null)
   const [authChecked, setAuthChecked] = useState(false)
+  const [canUseCamera, setCanUseCamera] = useState(false)
+  const [scannerOpen, setScannerOpen] = useState(false)
+  const [scannerInitialRawUrl, setScannerInitialRawUrl] = useState<string | null>(null)
+  const [scannedPages, setScannedPages] = useState<ScannedScorePage[]>([])
+  const [defaultProfileInstrument, setDefaultProfileInstrument] = useState<{
+    name: string
+    code: string
+  } | null>(null)
   const fileRef = useRef<File | null>(null)
 
   const isEn = locale === 'en'
@@ -196,7 +212,7 @@ export default function UploadPage({ params }: { params: Promise<{ locale: strin
   }, [analysisResult])
 
   useEffect(() => {
-    supabase.auth.getUser().then(({ data }) => {
+    supabase.auth.getUser().then(async ({ data }) => {
       if (!data.user) {
         router.replace(
           `/${locale}/login?next=${encodeURIComponent(`/${locale}/upload`)}&reason=auth_required`
@@ -205,8 +221,65 @@ export default function UploadPage({ params }: { params: Promise<{ locale: strin
       }
       setCurrentUser(data.user)
       setAuthChecked(true)
+
+      // Consultar instrumento predeterminado del perfil del músico (opcional)
+      try {
+        const { data: profile } = await supabase
+          .from('profiles')
+          .select('default_instrument_id')
+          .eq('id', data.user.id)
+          .maybeSingle()
+
+        if (profile?.default_instrument_id) {
+          const { data: inst } = await supabase
+            .from('instruments')
+            .select('code')
+            .eq('id', profile.default_instrument_id)
+            .maybeSingle()
+
+          if (inst?.code) {
+            const label = tInst.has(inst.code) ? tInst(inst.code) : inst.code
+            setDefaultProfileInstrument({ code: inst.code, name: label })
+          }
+        }
+      } catch {
+        /* opcional: no bloquear la carga si no existe instrumento predeterminado */
+      }
     })
-  }, [supabase, router, locale])
+  }, [supabase, router, locale, tInst])
+
+  // Detectar si el dispositivo permite captura con cámara
+  useEffect(() => {
+    let active = true
+    const detectCameraSupport = async () => {
+      if (typeof window === 'undefined' || typeof navigator === 'undefined') return
+      const isTouchMobile =
+        /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+        (navigator.maxTouchPoints > 1 && window.matchMedia?.('(pointer: coarse)').matches)
+      const hasMediaDevices = Boolean(navigator.mediaDevices?.getUserMedia)
+
+      if (!hasMediaDevices) {
+        if (active) setCanUseCamera(Boolean(isTouchMobile))
+        return
+      }
+
+      try {
+        if (typeof navigator.mediaDevices.enumerateDevices === 'function') {
+          const devices = await navigator.mediaDevices.enumerateDevices()
+          const hasVideoInput = devices.some((d) => d.kind === 'videoinput')
+          if (active) setCanUseCamera(hasVideoInput || Boolean(isTouchMobile))
+        } else if (active) {
+          setCanUseCamera(true)
+        }
+      } catch {
+        if (active) setCanUseCamera(hasMediaDevices || Boolean(isTouchMobile))
+      }
+    }
+    detectCameraSupport()
+    return () => {
+      active = false
+    }
+  }, [])
 
   // Obtener los sistemas de la página actualmente visible
   const activePageObj = pagesData.find((p) => p.pageNumber === currentPage)
@@ -308,6 +381,7 @@ export default function UploadPage({ params }: { params: Promise<{ locale: strin
     if (e.target.files && e.target.files[0]) {
       const selectedFile = e.target.files[0]
       fileRef.current = selectedFile
+      setScannedPages([])
       setFileName(selectedFile.name)
       setFileError(null)
       setSaveError(null)
@@ -396,6 +470,113 @@ export default function UploadPage({ params }: { params: Promise<{ locale: strin
       } finally {
         setIsAnalyzing(false)
       }
+    }
+  }
+
+  const handleScannedPagesComplete = async (capturedPages: ScannedScorePage[]) => {
+    setScannerOpen(false)
+    setScannerInitialRawUrl(null)
+    if (!capturedPages || capturedPages.length === 0) return
+
+    setScannedPages(capturedPages)
+    const generatedName =
+      capturedPages.length === 1
+        ? isEn
+          ? 'scanned-score-page-1.jpg'
+          : 'partitura-escaneada-pag-1.jpg'
+        : isEn
+          ? `scanned-score-${capturedPages.length}-pages.jpg`
+          : `partitura-escaneada-${capturedPages.length}-pags.jpg`
+
+    const primaryFile = dataUrlToFile(capturedPages[0].optimizedDataUrl, generatedName)
+    fileRef.current = primaryFile
+    setFileName(generatedName)
+    setFileError(null)
+    setSaveError(null)
+    setEnrichmentBadge(null)
+    setIsAnalyzing(true)
+    setAnalysisProgress(10)
+    setAnalysisStage(t('startingRead'))
+
+    try {
+      const output: ProcessedScoreOutput = await processScoreImages(
+        capturedPages.map((p) => ({
+          dataUrl: p.optimizedDataUrl,
+          width: p.width,
+          height: p.height,
+        })),
+        (stage, prog) => {
+          setAnalysisStage(stage)
+          setAnalysisProgress(Math.min(85, prog))
+        }
+      )
+
+      setFileType('image')
+      setMusicXmlContent(null)
+      setViewMode('uploaded')
+      setAnalysisResult(output.analysis)
+      setPageImages(output.pageImages)
+      setCurrentPage(1)
+
+      if (output.analysis.title) setTitle(output.analysis.title)
+      if (output.analysis.composer) setComposer(output.analysis.composer)
+      if (output.analysis.catalogRef) setCatalogRef(output.analysis.catalogRef)
+      if (output.analysis.keySignature) setKeySignature(output.analysis.keySignature)
+      if (output.analysis.timeSignature) setTimeSignature(output.analysis.timeSignature)
+      if (output.analysis.tempoBpm) setTempo(output.analysis.tempoBpm)
+      if (output.analysis.totalMeasures) setTotalMeasures(output.analysis.totalMeasures)
+
+      if (output.analysis.pages && output.analysis.pages.length > 0) {
+        setPagesData(output.analysis.pages)
+      }
+
+      const confPct = Math.round(
+        (output.analysis.confidence.metadata * 0.4 + output.analysis.confidence.layout * 0.6) * 100
+      )
+
+      const fallbackPart = defaultProfileInstrument
+        ? {
+            name: defaultProfileInstrument.name,
+            instrumentCode: defaultProfileInstrument.code,
+            partOrder: 1,
+          }
+        : { name: allInstrumentsLabel, partOrder: 1, instrumentCode: 'piano' }
+
+      const detectedParts =
+        output.analysis.parts && output.analysis.parts.length > 0
+          ? output.analysis.parts.map((p, idx) => ({
+              name: p.name,
+              instrumentCode: p.instrumentCode || defaultProfileInstrument?.code || 'violin_1',
+              partOrder: idx + 1,
+            }))
+          : [fallbackPart]
+
+      setParts(detectedParts)
+      setSelectedPartIndex(0)
+
+      if (detectedParts.length > 1) {
+        setAutoDetectedBadge(t('autoDetectedMulti', { count: detectedParts.length, conf: confPct }))
+      } else {
+        setAutoDetectedBadge(t('autoDetectedSingle', { conf: confPct }))
+      }
+
+      setAnalysisStage(t('enrichingStage'))
+      setAnalysisProgress(92)
+      await runMetadataEnrichment({
+        images: output.pageImages,
+        hints: {
+          title: output.analysis.title,
+          composer: output.analysis.composer,
+          fileName: generatedName,
+        },
+        currentPartsCount: detectedParts.length,
+      })
+      setAnalysisProgress(100)
+    } catch (err: any) {
+      console.warn('Error procesando partitura escaneada:', err)
+      setFileError(err?.message || t('analysisFallbackError'))
+    } finally {
+      setIsAnalyzing(false)
     }
   }
 
@@ -789,6 +970,62 @@ export default function UploadPage({ params }: { params: Promise<{ locale: strin
                     {uploadUxCopy.otherFormatsHint}
                   </p>
                 </div>
+
+                {/* Acciones de Escáner con Cámara y Optimización de Imagen */}
+                {(canUseCamera ||
+                  scannedPages.length > 0 ||
+                  (fileType === 'image' && pageImages.length > 0 && !isAnalyzing)) && (
+                  <div className="flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center gap-2.5">
+                    {canUseCamera && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setScannerInitialRawUrl(null)
+                          setScannerOpen(true)
+                        }}
+                        className="flex-1 sm:flex-none inline-flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 text-xs font-bold transition-colors min-h-[48px]"
+                      >
+                        <Camera className="w-4 h-4 shrink-0" />
+                        <span>
+                          {scannedPages.length > 0
+                            ? tScanner('manageScannedPagesBtn', { count: scannedPages.length })
+                            : tScanner('openCameraBtn')}
+                        </span>
+                      </button>
+                    )}
+
+                    {!canUseCamera && scannedPages.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setScannerInitialRawUrl(null)
+                          setScannerOpen(true)
+                        }}
+                        className="flex-1 sm:flex-none inline-flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 text-xs font-bold transition-colors min-h-[48px]"
+                      >
+                        <Crop className="w-4 h-4 shrink-0" />
+                        <span>{tScanner('manageScannedPagesBtn', { count: scannedPages.length })}</span>
+                      </button>
+                    )}
+
+                    {fileType === 'image' &&
+                      pageImages.length > 0 &&
+                      scannedPages.length === 0 &&
+                      !isAnalyzing && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setScannerInitialRawUrl(pageImages[0].dataUrl)
+                            setScannerOpen(true)
+                          }}
+                          className="flex-1 sm:flex-none inline-flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 hover:border-amber-500/40 text-slate-200 text-xs font-semibold transition-colors min-h-[48px]"
+                        >
+                          <Crop className="w-4 h-4 text-amber-400 shrink-0" />
+                          <span>{tScanner('optimizeUploadedImageBtn')}</span>
+                        </button>
+                      )}
+                  </div>
+                )}
 
                 {isAnalyzing && (
                   <div className="mt-4 p-4 rounded-xl bg-slate-900 border border-amber-500/30 flex items-center gap-3">
@@ -1569,6 +1806,17 @@ export default function UploadPage({ params }: { params: Promise<{ locale: strin
           </div>
         )}
       </div>
+
+      <ScoreCameraScannerModal
+        open={scannerOpen}
+        initialRawDataUrl={scannerInitialRawUrl}
+        initialPages={scannedPages.length > 0 ? scannedPages : undefined}
+        onClose={() => {
+          setScannerOpen(false)
+          setScannerInitialRawUrl(null)
+        }}
+        onComplete={(captured) => void handleScannedPagesComplete(captured)}
+      />
     </main>
   )
 }

@@ -246,12 +246,20 @@ export async function POST(req: NextRequest) {
         const imagesList: Array<{ pageNumber: number; dataUrl: string }> = JSON.parse(rawPageImages)
         for (const item of imagesList) {
           if (item.dataUrl && item.dataUrl.startsWith('data:image/')) {
+            const mimeMatch = item.dataUrl.match(/^data:(image\/[a-z0-9.+-]+);base64,/i)
+            const contentType = mimeMatch?.[1]?.toLowerCase() || 'image/png'
+            const pageExt =
+              contentType === 'image/jpeg' || contentType === 'image/jpg'
+                ? 'jpg'
+                : contentType === 'image/webp'
+                  ? 'webp'
+                  : 'png'
             const base64Data = item.dataUrl.split(',')[1]
             if (base64Data) {
               const imgBuffer = Buffer.from(base64Data, 'base64')
-              const pPath = `${user.id}/${crypto.randomUUID()}/${slug}-page-${item.pageNumber}.png`
+              const pPath = `${user.id}/${crypto.randomUUID()}/${slug}-page-${item.pageNumber}.${pageExt}`
               const { error: pErr } = await supabase.storage.from('scores').upload(pPath, imgBuffer, {
-                contentType: 'image/png',
+                contentType,
                 upsert: true,
               })
               if (!pErr) {

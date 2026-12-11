@@ -223,3 +223,98 @@ export async function processScoreFile(
 
   throw new Error(msg.unsupported)
 }
+
+export interface CapturedScorePageInput {
+  dataUrl: string
+  width?: number
+  height?: number
+}
+
+/**
+ * Procesa una o varias páginas de partitura capturadas/optimizadas (cámara o galería),
+ * ejecutando la detección automática de pentagramas y compases en todas las páginas.
+ */
+export async function processScoreImages(
+  pages: CapturedScorePageInput[],
+  onProgress?: (stage: string, progress: number) => void
+): Promise<ProcessedScoreOutput> {
+  const isEn = isEnglishLocale()
+  const msg = {
+    emptyError: isEn
+      ? 'At least one captured page is required.'
+      : 'Se requiere al menos una página capturada.',
+    imageLoadError: isEn
+      ? 'Could not load one of the captured pages.'
+      : 'No se pudo cargar una de las páginas capturadas.',
+    canvasError: isEn
+      ? 'Could not initialize image context.'
+      : 'No se pudo inicializar el contexto de imagen.',
+    processingPage: (p: number, total: number) =>
+      isEn ? `Processing page ${p} of ${total}...` : `Procesando página ${p} de ${total}...`,
+    detectingStaves: isEn
+      ? 'Detecting staves and measures...'
+      : 'Detectando pentagramas y compases...',
+    done: isEn ? 'Analysis complete' : 'Análisis completado',
+  }
+
+  if (!pages || pages.length === 0) {
+    throw new Error(msg.emptyError)
+  }
+
+  const pageImages: Array<{ pageNumber: number; dataUrl: string; width: number; height: number }> = []
+  const pagesBuffers: PixelBuffer[] = []
+
+  for (let i = 0; i < pages.length; i++) {
+    const pageNum = i + 1
+    onProgress?.(msg.processingPage(pageNum, pages.length), 15 + Math.floor((pageNum / pages.length) * 60))
+
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image()
+      el.onload = () => resolve(el)
+      el.onerror = () => reject(new Error(msg.imageLoadError))
+      el.src = pages[i].dataUrl
+    })
+
+    const w = img.naturalWidth || img.width || pages[i].width || 1200
+    const h = img.naturalHeight || img.height || pages[i].height || 1600
+    const canvas = document.createElement('canvas')
+    canvas.width = w
+    canvas.height = h
+    const ctx = canvas.getContext('2d', { willReadFrequently: true })
+    if (!ctx) throw new Error(msg.canvasError)
+
+    ctx.drawImage(img, 0, 0, w, h)
+    const imageData = ctx.getImageData(0, 0, w, h)
+
+    pageImages.push({
+      pageNumber: pageNum,
+      dataUrl: pages[i].dataUrl,
+      width: w,
+      height: h,
+    })
+
+    pagesBuffers.push({
+      width: w,
+      height: h,
+      data: imageData.data,
+      isRgba: true,
+    })
+  }
+
+  onProgress?.(msg.detectingStaves, 82)
+  const analysis = analyzeScore({
+    fileType: 'image',
+    pagesBuffers,
+    pageWidth: pageImages[0]?.width || 1200,
+    pageHeight: pageImages[0]?.height || 1600,
+    pageCount: pageImages.length,
+  })
+
+  onProgress?.(msg.done, 100)
+
+  return {
+    analysis,
+    pageImages,
+    fileType: 'image',
+  }
+}
