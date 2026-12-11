@@ -27,6 +27,8 @@ export interface DetectedSystem {
   bboxH: number
   staves: DetectedStaff[]
   measures: DetectedMeasure[]
+  /** True cuando se detecta visualmente una llave / brace `{` uniendo 2 pentagramas (mano derecha + mano izquierda) */
+  hasGrandStaffBrace?: boolean
   confidence: number
 }
 
@@ -49,6 +51,12 @@ export interface DetectedPart {
   instrumentCode?: string
   partOrder: number
   deskCount?: number
+  /** True si el instrumento usa dos manos / Gran Pentagrama (Piano, Arpa, Órgano, Guitarra a 2 pentagramas, etc.) */
+  isTwoHands?: boolean
+  /** Número de pentagramas agrupados por este instrumento (ej. 2 para Piano/Arpa, 3 para Órgano) */
+  staffCount?: number
+  /** Motivo de la detección (ej. 'brace', 'grand_staff', 'two_hands_cue', 'instrument_name') */
+  twoHandsReason?: 'brace' | 'grand_staff' | 'two_hands_cue' | 'instrument_name'
 }
 
 export interface ScoreAnalysisResult {

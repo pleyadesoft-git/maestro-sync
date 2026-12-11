@@ -34,6 +34,10 @@ import {
   Wand2,
   Camera,
   Crop,
+  Play,
+  Pause,
+  RotateCcw,
+  CheckCircle2,
 } from 'lucide-react'
 
 const KEY_SIGNATURES = [
@@ -76,7 +80,7 @@ const STANDARD_INSTRUMENTS_BY_LOCALE: Record<'es' | 'en', string[]> = {
     'Flauta', 'Piccolo', 'Oboe', 'Corno Inglés', 'Clarinete', 'Clarinete Bajo', 'Fagot', 'Contrafagot',
     'Saxofón Alto', 'Saxofón Tenor', 'Saxofón Barítono',
     'Corno', 'Trompeta', 'Trombón', 'Tuba', 'Eufonio',
-    'Timbales', 'Percusión', 'Batería', 'Piano', 'Arpa', 'Guitarra', 'Bajo',
+    'Timbales', 'Percusión', 'Batería', 'Piano', 'Órgano', 'Arpa', 'Acordeón', 'Clavecín', 'Celesta', 'Marimba', 'Guitarra', 'Bajo',
     'Soprano', 'Contralto', 'Tenor', 'Bajo (Voz)', 'Todos',
   ],
   en: [
@@ -84,7 +88,7 @@ const STANDARD_INSTRUMENTS_BY_LOCALE: Record<'es' | 'en', string[]> = {
     'Flute', 'Piccolo', 'Oboe', 'English Horn', 'Clarinet', 'Bass Clarinet', 'Bassoon', 'Contrabassoon',
     'Alto Saxophone', 'Tenor Saxophone', 'Baritone Saxophone',
     'French Horn', 'Trumpet', 'Trombone', 'Tuba', 'Euphonium',
-    'Timpani', 'Percussion', 'Drums', 'Piano', 'Harp', 'Guitar', 'Bass',
+    'Timpani', 'Percussion', 'Drums', 'Piano', 'Organ', 'Harp', 'Accordion', 'Harpsichord', 'Celesta', 'Marimba', 'Guitar', 'Bass',
     'Soprano', 'Alto', 'Tenor', 'Bass (Voice)', 'All',
   ],
 }
@@ -116,10 +120,16 @@ export default function UploadPage({ params }: { params: Promise<{ locale: strin
   const [copyrightAccepted, setCopyrightAccepted] = useState(false)
   const [consentError, setConsentError] = useState<string | null>(null)
 
-  // Partes e instrumentación (Punto 6)
-  const [parts, setParts] = useState<Array<{ name: string; instrumentCode?: string; partOrder: number }>>([
-    { name: allInstrumentsLabel, partOrder: 1, instrumentCode: 'piano' }
-  ])
+  // Partes e instrumentación (Punto 6 + detección de 2 manos / Gran Pentagrama)
+  const [parts, setParts] = useState<
+    Array<{
+      name: string
+      instrumentCode?: string
+      partOrder: number
+      isTwoHands?: boolean
+      staffCount?: number
+    }>
+  >([{ name: allInstrumentsLabel, partOrder: 1, instrumentCode: 'piano' }])
   const [selectedPartIndex, setSelectedPartIndex] = useState(0)
 
   // Estado del análisis automático
@@ -137,6 +147,20 @@ export default function UploadPage({ params }: { params: Promise<{ locale: strin
   const [pagesData, setPagesData] = useState<DetectedPage[]>([])
   const [activeSystemId, setActiveSystemId] = useState<string>('sys-1')
   const [viewMode, setViewMode] = useState<'uploaded' | 'digital'>('uploaded')
+
+  // Estado de previsualización OMR y prueba de cursor OSMD en Paso 2
+  const [isTranscribingPreview, setIsTranscribingPreview] = useState(false)
+  const [omrPreviewError, setOmrPreviewError] = useState<string | null>(null)
+  const [omrPreviewInfo, setOmrPreviewInfo] = useState<{
+    providerUsed: string
+    measuresExtracted: number
+    pagesTranscribed: number
+  } | null>(null)
+  const [previewMeasure, setPreviewMeasure] = useState(1)
+  const [isPreviewPlaying, setIsPreviewPlaying] = useState(false)
+  const [osmdVerifiedMeasures, setOsmdVerifiedMeasures] = useState<number | null>(null)
+  const previewRafRef = useRef<number | null>(null)
+  const previewAnchorRef = useRef<{ startedAtMs: number; startMeasure: number } | null>(null)
 
   const [isSaving, setIsSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
@@ -281,6 +305,127 @@ export default function UploadPage({ params }: { params: Promise<{ locale: strin
     }
   }, [])
 
+  // Loop de prueba interactiva del cursor nativo de OSMD en Paso 2 (sin drift con requestAnimationFrame)
+  useEffect(() => {
+    if (!isPreviewPlaying || step !== 'mark' || !musicXmlContent) {
+      if (previewRafRef.current) {
+        cancelAnimationFrame(previewRafRef.current)
+        previewRafRef.current = null
+      }
+      previewAnchorRef.current = null
+      return
+    }
+
+    const effectiveMax = Math.max(1, osmdVerifiedMeasures || totalMeasures || 1)
+    const tsBeats = Math.max(1, parseInt((timeSignature || '4/4').split('/')[0], 10) || 4)
+    const effectiveTempo = Math.min(260, Math.max(30, Number(tempo) || 120))
+    const secondsPerMeasure = (tsBeats * 60) / effectiveTempo
+
+    previewAnchorRef.current = {
+      startedAtMs: performance.now(),
+      startMeasure: previewMeasure >= effectiveMax ? 1 : previewMeasure,
+    }
+    if (previewMeasure >= effectiveMax) {
+      setPreviewMeasure(1)
+    }
+
+    const tick = () => {
+      const anchor = previewAnchorRef.current
+      if (!anchor) return
+      const elapsedSec = Math.max(0, (performance.now() - anchor.startedAtMs) / 1000)
+      const nextMeasure = anchor.startMeasure + Math.floor(elapsedSec / secondsPerMeasure)
+      if (nextMeasure >= effectiveMax) {
+        setPreviewMeasure(effectiveMax)
+        setIsPreviewPlaying(false)
+        return
+      }
+      setPreviewMeasure((prev) => (prev === nextMeasure ? prev : nextMeasure))
+      previewRafRef.current = requestAnimationFrame(tick)
+    }
+
+    previewRafRef.current = requestAnimationFrame(tick)
+    return () => {
+      if (previewRafRef.current) {
+        cancelAnimationFrame(previewRafRef.current)
+        previewRafRef.current = null
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isPreviewPlaying, step, musicXmlContent, tempo, timeSignature, osmdVerifiedMeasures, totalMeasures])
+
+  // Transcribir PDF/imagen a MusicXML en Paso 2 para verificar OSMD antes de guardar
+  const handleTranscribePreviewToOmr = async () => {
+    if (isTranscribingPreview) return
+    setIsTranscribingPreview(true)
+    setOmrPreviewError(null)
+    setIsPreviewPlaying(false)
+
+    try {
+      const { data: sessionData } = await supabase.auth.getSession()
+      const token = sessionData.session?.access_token
+      if (!token) {
+        throw new Error(t('authRequiredSave'))
+      }
+
+      const hintsPayload = {
+        title: title.trim() || undefined,
+        composer: composer.trim() || undefined,
+        keySignature,
+        timeSignature,
+        tempoBpm: tempo,
+        instruments: parts.map((p) => p.name).filter(Boolean),
+      }
+
+      let res: Response
+      if (fileType === 'pdf' && fileRef.current) {
+        const fd = new FormData()
+        fd.append('file', fileRef.current)
+        fd.append('hints', JSON.stringify(hintsPayload))
+        res = await fetch('/api/scores/transcribe-omr', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+          body: fd,
+        })
+      } else if (pageImages.length > 0) {
+        res = await fetch('/api/scores/transcribe-omr', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            images: pageImages.slice(0, 8).map((p) => p.dataUrl),
+            hints: hintsPayload,
+          }),
+        })
+      } else {
+        throw new Error(t('selectFileStep1'))
+      }
+
+      const json = await res.json()
+      if (!res.ok || !json.ok || !json.musicXml) {
+        throw new Error(json.error || t('omrPreviewErrorFallback'))
+      }
+
+      setMusicXmlContent(json.musicXml)
+      setPreviewMeasure(1)
+      setOsmdVerifiedMeasures(null)
+      setOmrPreviewInfo({
+        providerUsed: json.providerUsed || 'homr-tromr',
+        measuresExtracted: Number(json.measuresExtracted) || totalMeasures,
+        pagesTranscribed: Number(json.pagesTranscribed) || Math.max(1, pageImages.length),
+      })
+      if (typeof json.measuresExtracted === 'number' && json.measuresExtracted > 0) {
+        setTotalMeasures(json.measuresExtracted)
+      }
+      setViewMode('digital')
+    } catch (err: any) {
+      setOmrPreviewError(err?.message || t('omrPreviewErrorFallback'))
+    } finally {
+      setIsTranscribingPreview(false)
+    }
+  }
+
   // Obtener los sistemas de la página actualmente visible
   const activePageObj = pagesData.find((p) => p.pageNumber === currentPage)
   const currentSystems = activePageObj?.systems || []
@@ -344,14 +489,35 @@ export default function UploadPage({ params }: { params: Promise<{ locale: strin
         filledAny = true
       }
       if (Array.isArray(m.instruments) && m.instruments.length > 0 && (opts.currentPartsCount ?? parts.length) <= 1) {
+        const TWO_HANDS_RE = /\b(piano|arpa|harp|[oó]rgano|organ|acorde[oó]n|accordion|clavec[ií]n|harpsichord|celesta|marimba|teclado|keyboard)\b/i
         setParts(
-          m.instruments.map((inst: string, idx: number) => ({
-            name: inst,
-            instrumentCode: 'violin_1',
-            partOrder: idx + 1,
-          }))
+          m.instruments.map((inst: string, idx: number) => {
+            const twoHands = Boolean(m.isTwoHands && m.instruments.length === 1) || TWO_HANDS_RE.test(inst)
+            return {
+              name: inst,
+              instrumentCode: twoHands ? 'piano' : 'violin_1',
+              partOrder: idx + 1,
+              isTwoHands: twoHands || undefined,
+              staffCount: twoHands ? 2 : 1,
+            }
+          })
         )
         setSelectedPartIndex(0)
+        filledAny = true
+      } else if (m.isTwoHands && parts.length === 1 && !parts[0].isTwoHands) {
+        setParts((prev) =>
+          prev.map((p, idx) =>
+            idx === 0
+              ? {
+                  ...p,
+                  name: p.name === allInstrumentsLabel ? 'Piano' : p.name,
+                  instrumentCode: p.instrumentCode || 'piano',
+                  isTwoHands: true,
+                  staffCount: 2,
+                }
+              : p
+          )
+        )
         filledAny = true
       }
 
@@ -386,6 +552,11 @@ export default function UploadPage({ params }: { params: Promise<{ locale: strin
       setFileError(null)
       setSaveError(null)
       setEnrichmentBadge(null)
+      setOmrPreviewError(null)
+      setOmrPreviewInfo(null)
+      setOsmdVerifiedMeasures(null)
+      setPreviewMeasure(1)
+      setIsPreviewPlaying(false)
       setIsAnalyzing(true)
       setAnalysisProgress(10)
       setAnalysisStage(t('startingRead'))
@@ -403,7 +574,7 @@ export default function UploadPage({ params }: { params: Promise<{ locale: strin
 
         if (output.fileType === 'musicxml') {
           try {
-            const xml = await selectedFile.text()
+            const xml = output.musicXmlContent ?? (await selectedFile.text())
             setMusicXmlContent(xml)
             setViewMode('digital')
           } catch {
@@ -433,8 +604,10 @@ export default function UploadPage({ params }: { params: Promise<{ locale: strin
         const detectedParts = output.analysis.parts && output.analysis.parts.length > 0
           ? output.analysis.parts.map((p, idx) => ({
               name: p.name,
-              instrumentCode: p.instrumentCode || 'violin_1',
+              instrumentCode: p.instrumentCode || (p.isTwoHands ? 'piano' : 'violin_1'),
               partOrder: idx + 1,
+              isTwoHands: p.isTwoHands,
+              staffCount: p.staffCount,
             }))
           : [{ name: allInstrumentsLabel, partOrder: 1, instrumentCode: 'piano' }]
         setParts(detectedParts)
@@ -494,6 +667,11 @@ export default function UploadPage({ params }: { params: Promise<{ locale: strin
     setFileError(null)
     setSaveError(null)
     setEnrichmentBadge(null)
+    setOmrPreviewError(null)
+    setOmrPreviewInfo(null)
+    setOsmdVerifiedMeasures(null)
+    setPreviewMeasure(1)
+    setIsPreviewPlaying(false)
     setIsAnalyzing(true)
     setAnalysisProgress(10)
     setAnalysisStage(t('startingRead'))
@@ -546,8 +724,10 @@ export default function UploadPage({ params }: { params: Promise<{ locale: strin
         output.analysis.parts && output.analysis.parts.length > 0
           ? output.analysis.parts.map((p, idx) => ({
               name: p.name,
-              instrumentCode: p.instrumentCode || defaultProfileInstrument?.code || 'violin_1',
+              instrumentCode: p.instrumentCode || (p.isTwoHands ? 'piano' : defaultProfileInstrument?.code || 'violin_1'),
               partOrder: idx + 1,
+              isTwoHands: p.isTwoHands,
+              staffCount: p.staffCount,
             }))
           : [fallbackPart]
 
@@ -580,7 +760,16 @@ export default function UploadPage({ params }: { params: Promise<{ locale: strin
     }
   }
 
-  const handleUpdatePart = (index: number, updates: Partial<{ name: string; instrumentCode: string; partOrder: number }>) => {
+  const handleUpdatePart = (
+    index: number,
+    updates: Partial<{
+      name: string
+      instrumentCode: string
+      partOrder: number
+      isTwoHands: boolean
+      staffCount: number
+    }>
+  ) => {
     setParts((prev) => prev.map((p, i) => (i === index ? { ...p, ...updates } : p)))
   }
 
@@ -812,6 +1001,16 @@ export default function UploadPage({ params }: { params: Promise<{ locale: strin
       if (pageImages.length > 0) {
         formData.append('pageImages', JSON.stringify(pageImages.map((p) => ({ pageNumber: p.pageNumber, dataUrl: p.dataUrl }))))
       }
+
+      // Si ya transcribimos y verificamos el MusicXML en Paso 2, enviarlo para evitar duplicar OMR al guardar
+      if (fileType !== 'musicxml' && musicXmlContent) {
+        formData.append('preTranscribedMusicXml', musicXmlContent)
+        if (omrPreviewInfo?.providerUsed) {
+          formData.append('preTranscribedProvider', omrPreviewInfo.providerUsed)
+        }
+      }
+
+      setIsPreviewPlaying(false)
 
       const res = await fetch('/api/scores/upload', {
         method: 'POST',
@@ -1334,10 +1533,24 @@ export default function UploadPage({ params }: { params: Promise<{ locale: strin
                         <select
                           value={
                             standardInstruments.find(
-                              (si) => si.toLowerCase() === (part.instrumentCode || '').toLowerCase()
+                              (si) =>
+                                si.toLowerCase() === (part.name || '').toLowerCase() ||
+                                si.toLowerCase() === (part.instrumentCode || '').toLowerCase()
                             ) || allInstrumentsLabel
                           }
-                          onChange={(e) => handleUpdatePart(idx, { instrumentCode: e.target.value })}
+                          onChange={(e) => {
+                            const chosen = e.target.value
+                            const isKnownTwoHands =
+                              /\b(piano|arpa|harp|[oó]rgano|organ|acorde[oó]n|accordion|clavec[ií]n|harpsichord|celesta|marimba)\b/i.test(
+                                chosen
+                              )
+                            handleUpdatePart(idx, {
+                              name: chosen,
+                              instrumentCode: chosen,
+                              isTwoHands: isKnownTwoHands || part.isTwoHands,
+                              staffCount: isKnownTwoHands || part.isTwoHands ? 2 : 1,
+                            })
+                          }}
                           className="w-full h-9 px-2.5 rounded-lg bg-slate-900 border border-slate-800 text-slate-200 text-xs focus:outline-none focus:border-amber-500"
                         >
                           {standardInstruments.map((inst) => (
@@ -1347,6 +1560,27 @@ export default function UploadPage({ params }: { params: Promise<{ locale: strin
                           ))}
                         </select>
                       </div>
+
+                      {/* Indicador / Selector de 2 Manos (Gran Pentagrama: Piano, Arpa, Guitarra, Órgano, etc.) */}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const nextTwoHands = !part.isTwoHands
+                          handleUpdatePart(idx, {
+                            isTwoHands: nextTwoHands,
+                            staffCount: nextTwoHands ? 2 : 1,
+                          })
+                        }}
+                        aria-pressed={Boolean(part.isTwoHands)}
+                        title={t('twoHandsToggleTooltip')}
+                        className={`h-9 px-2.5 rounded-lg border text-[11px] font-semibold whitespace-nowrap transition-colors cursor-pointer shrink-0 ${
+                          part.isTwoHands
+                            ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25'
+                            : 'bg-slate-900 border-slate-800 text-slate-400 hover:border-amber-500/40 hover:text-slate-200'
+                        }`}
+                      >
+                        {part.isTwoHands ? t('twoHandsBadge') : t('singleStaffBadge')}
+                      </button>
 
                       {parts.length > 1 && (
                         <button
@@ -1433,15 +1667,20 @@ export default function UploadPage({ params }: { params: Promise<{ locale: strin
                 </div>
 
                 <div className="flex items-center gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800">
-                  <button
-                    type="button"
-                    onClick={() => setViewMode('uploaded')}
-                    className={`px-2.5 py-1 rounded-lg text-xs font-medium transition-colors ${
-                      viewMode === 'uploaded' ? 'bg-amber-500 text-slate-950 font-bold' : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    {t('viewOriginal')}
-                  </button>
+                  {activePageImage && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsPreviewPlaying(false)
+                        setViewMode('uploaded')
+                      }}
+                      className={`px-2.5 py-1 rounded-lg text-xs font-medium transition-colors ${
+                        viewMode === 'uploaded' ? 'bg-amber-500 text-slate-950 font-bold' : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {t('viewOriginal')}
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => setViewMode('digital')}
@@ -1453,6 +1692,135 @@ export default function UploadPage({ params }: { params: Promise<{ locale: strin
                   </button>
                 </div>
               </div>
+
+              {/* Banner OMR para PDF/Imagen: convertir a MusicXML y verificar OSMD antes de guardar */}
+              {fileType !== 'musicxml' && !musicXmlContent && (
+                <div className="w-full rounded-xl border border-amber-500/35 bg-amber-500/10 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-start gap-2.5">
+                    <Sparkles className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                    <div className="space-y-0.5">
+                      <p className="text-xs font-bold text-amber-200">{t('omrPreviewTitle')}</p>
+                      <p className="text-[11px] text-slate-300 leading-snug">{t('omrPreviewDesc')}</p>
+                    </div>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="primary"
+                    size="sm"
+                    disabled={isTranscribingPreview}
+                    onClick={() => void handleTranscribePreviewToOmr()}
+                    className="shrink-0 h-10 text-xs font-bold flex items-center gap-1.5"
+                  >
+                    {isTranscribingPreview ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>{t('omrPreviewTranscribing')}</span>
+                      </>
+                    ) : (
+                      <>
+                        <Wand2 className="w-3.5 h-3.5" />
+                        <span>{t('omrPreviewBtn')}</span>
+                      </>
+                    )}
+                  </Button>
+                </div>
+              )}
+
+              {omrPreviewError && (
+                <div
+                  role="alert"
+                  className="w-full rounded-xl border border-rose-500/40 bg-rose-950/30 px-3.5 py-2.5 text-xs text-rose-200 flex items-start justify-between gap-3"
+                >
+                  <div className="flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                    <span>{omrPreviewError}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleTranscribePreviewToOmr()}
+                    disabled={isTranscribingPreview}
+                    className="shrink-0 text-amber-300 hover:text-amber-200 font-semibold underline"
+                  >
+                    {t('omrPreviewRetry')}
+                  </button>
+                </div>
+              )}
+
+              {/* Barra interactiva de prueba del cursor nativo de OSMD (para MusicXML directo o transcrito con OMR) */}
+              {musicXmlContent && viewMode === 'digital' && (
+                <div className="w-full rounded-xl border border-emerald-500/30 bg-slate-950/90 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setIsPreviewPlaying((p) => !p)}
+                      aria-label={isPreviewPlaying ? t('osmdTestPause') : t('osmdTestPlay')}
+                      className="h-9 px-3 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs flex items-center gap-1.5 shadow transition-colors cursor-pointer"
+                    >
+                      {isPreviewPlaying ? (
+                        <>
+                          <Pause className="w-3.5 h-3.5 fill-current" />
+                          <span>{t('osmdTestPause')}</span>
+                        </>
+                      ) : (
+                        <>
+                          <Play className="w-3.5 h-3.5 fill-current" />
+                          <span>{t('osmdTestPlay')}</span>
+                        </>
+                      )}
+                    </button>
+
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsPreviewPlaying(false)
+                          setPreviewMeasure((m) => Math.max(1, m - 1))
+                        }}
+                        disabled={previewMeasure <= 1}
+                        aria-label={t('osmdTestPrev')}
+                        className="h-9 w-9 rounded-lg bg-slate-900 border border-slate-800 hover:border-amber-500/50 text-slate-300 disabled:opacity-40 flex items-center justify-center cursor-pointer"
+                      >
+                        <ChevronLeft className="w-4 h-4" />
+                      </button>
+                      <span className="px-2.5 font-mono text-xs font-bold text-amber-400">
+                        {t('measureShort', { num: previewMeasure })} / {osmdVerifiedMeasures || totalMeasures}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsPreviewPlaying(false)
+                          const maxM = Math.max(1, osmdVerifiedMeasures || totalMeasures || 1)
+                          setPreviewMeasure((m) => Math.min(maxM, m + 1))
+                        }}
+                        disabled={previewMeasure >= Math.max(1, osmdVerifiedMeasures || totalMeasures || 1)}
+                        aria-label={t('osmdTestNext')}
+                        className="h-9 w-9 rounded-lg bg-slate-900 border border-slate-800 hover:border-amber-500/50 text-slate-300 disabled:opacity-40 flex items-center justify-center cursor-pointer"
+                      >
+                        <ChevronRight className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsPreviewPlaying(false)
+                          setPreviewMeasure(1)
+                        }}
+                        title={t('osmdTestReset')}
+                        aria-label={t('osmdTestReset')}
+                        className="h-9 w-9 rounded-lg bg-slate-900 border border-slate-800 hover:border-amber-500/50 text-slate-400 hover:text-amber-300 flex items-center justify-center cursor-pointer"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {osmdVerifiedMeasures && (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-[11px] font-semibold">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      <span>{t('osmdVerifiedBadge', { count: osmdVerifiedMeasures })}</span>
+                    </span>
+                  )}
+                </div>
+              )}
 
               {/* Selector de Instrumento/Parte a previsualizar */}
               {parts.length > 1 && (
@@ -1494,9 +1862,17 @@ export default function UploadPage({ params }: { params: Promise<{ locale: strin
                     title={title || t('scoreInProgress')}
                     composer={composer || t('composerLabel')}
                     timeSignature={timeSignature}
+                    tempoBpm={tempo}
                     selectedInstrument={parts[selectedPartIndex]?.name || allInstrumentsLabel}
                     musicXml={musicXmlContent}
-                    viewMode={fileType === 'musicxml' ? 'digital' : viewMode === 'uploaded' ? 'facsimile' : 'digital'}
+                    activeMeasure={previewMeasure}
+                    viewMode={fileType === 'musicxml' || Boolean(musicXmlContent) ? (viewMode === 'uploaded' && activePageImage ? 'facsimile' : 'digital') : 'digital'}
+                    onScoreLoaded={(info) => {
+                      if (info.totalMeasures > 0) {
+                        setOsmdVerifiedMeasures(info.totalMeasures)
+                        setTotalMeasures(info.totalMeasures)
+                      }
+                    }}
                     labels={{
                       facsimile: tSheet('facsimile'),
                       digitalSvg: tSheet('digitalSvg'),
@@ -1513,8 +1889,8 @@ export default function UploadPage({ params }: { params: Promise<{ locale: strin
                   />
                 )}
 
-                {/* Overlaid Systems & Staves */}
-                {currentSystems.map((sys) => {
+                {/* Overlaid Systems & Staves (solo en vista Facsímil; OSMD gestiona su resaltado nativo) */}
+                {activePageImage && viewMode === 'uploaded' && currentSystems.map((sys) => {
                   const targetStaff = sys.staves?.[selectedPartIndex]
                   const highlightBox = targetStaff
                     ? {

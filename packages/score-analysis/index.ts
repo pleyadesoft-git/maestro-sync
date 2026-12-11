@@ -1,5 +1,6 @@
 export type * from './types.ts'
 export * from './musicxml.ts'
+export * from './musicxmlNormalizer.ts'
 export * from './staffDetector.ts'
 export * from './metadataDetector.ts'
 
@@ -77,49 +78,121 @@ export function analyzeScore(input: AnalyzeScoreInput): ScoreAnalysisResult {
     ? totalLayoutConf / detectedPages.length
     : 0.4
 
-  // Determinar partes e instrumentación detectando pentagramas múltiples o nombres de instrumentos
+  // Determinar partes e instrumentación detectando llaves `{` (Gran Pentagrama / dos manos) o nombres de instrumentos
+  const TWO_HANDS_NAMES_REGEX = /\b(piano|arpa|harp|[oó]rgano|organ|acorde[oó]n|accordion|clavec[ií]n|harpsichord|marimba|celesta|teclado|keyboard)\b/i
+  const GUITAR_NAME_REGEX = /\b(guitarra|guitar)\b/i
+
+  const inferCodeFromName = (name: string): string | undefined => {
+    const lower = name.toLowerCase()
+    if (/piano|teclado|keyboard/.test(lower)) return 'piano'
+    if (/arpa|harp/.test(lower)) return 'harp'
+    if (/[oó]rgano|organ/.test(lower)) return 'organ'
+    if (/guitarra|guitar/.test(lower)) return 'guitar'
+    if (/acorde[oó]n|accordion/.test(lower)) return 'accordion'
+    if (/clavec[ií]n|harpsichord/.test(lower)) return 'harpsichord'
+    if (/marimba/.test(lower)) return 'marimba'
+    if (/celesta/.test(lower)) return 'celesta'
+    return undefined
+  }
+
   const parts: DetectedPart[] = []
   const maxStavesInAnySystem = Math.max(
     1,
     ...detectedPages.flatMap((p) => p.systems.map((s) => s.staves.length))
   )
+  const systemsWithBrace = detectedPages.flatMap((p) => p.systems).filter((s) => s.hasGrandStaffBrace)
+  const hasVisualGrandStaffBrace = systemsWithBrace.length > 0
+  const hasTwoHandsTextCue = Boolean(textMeta.hasTwoHandsIndication)
+  const detectedTwoHandsName = textMeta.detectedInstrumentNames.find(
+    (n) => TWO_HANDS_NAMES_REGEX.test(n) || (maxStavesInAnySystem >= 2 && GUITAR_NAME_REGEX.test(n))
+  )
 
-  if (textMeta.detectedInstrumentNames.length > 0) {
+  if (
+    maxStavesInAnySystem === 2 &&
+    (hasVisualGrandStaffBrace || hasTwoHandsTextCue || Boolean(detectedTwoHandsName))
+  ) {
+    // Gran Pentagrama (2 manos unidas por llave `{` o indicación de mano derecha + izquierda):
+    // Unificar ambos pentagramas bajo UN solo instrumento (Piano, Arpa, Guitarra, Órgano, etc.)
+    const resolvedName = detectedTwoHandsName || 'Piano'
+    const resolvedCode = inferCodeFromName(resolvedName) || 'piano'
+    parts.push({
+      name: resolvedName,
+      instrumentCode: resolvedCode,
+      partOrder: 1,
+      deskCount: 1,
+      isTwoHands: true,
+      staffCount: 2,
+      twoHandsReason: hasVisualGrandStaffBrace
+        ? 'brace'
+        : hasTwoHandsTextCue
+          ? 'two_hands_cue'
+          : 'instrument_name',
+    })
+  } else if (
+    maxStavesInAnySystem === 3 &&
+    (hasVisualGrandStaffBrace || Boolean(detectedTwoHandsName))
+  ) {
+    // Formato clásico Voz / Solista + Acompañamiento a 2 manos (Piano / Arpa)
+    const soloInstrument = textMeta.detectedInstrumentNames.find((n) => n !== detectedTwoHandsName) || 'Voz / Solista'
+    const accompanimentName = detectedTwoHandsName || 'Piano'
+    parts.push({
+      name: soloInstrument,
+      partOrder: 1,
+      deskCount: 1,
+      staffCount: 1,
+    })
+    parts.push({
+      name: accompanimentName,
+      instrumentCode: inferCodeFromName(accompanimentName) || 'piano',
+      partOrder: 2,
+      deskCount: 1,
+      isTwoHands: true,
+      staffCount: 2,
+      twoHandsReason: hasVisualGrandStaffBrace ? 'brace' : 'instrument_name',
+    })
+  } else if (textMeta.detectedInstrumentNames.length > 0) {
     textMeta.detectedInstrumentNames.forEach((name, idx) => {
+      const isTwoHands = TWO_HANDS_NAMES_REGEX.test(name)
       parts.push({
         name,
+        instrumentCode: inferCodeFromName(name),
         partOrder: idx + 1,
         deskCount: 1,
+        isTwoHands: isTwoHands || undefined,
+        staffCount: isTwoHands ? 2 : 1,
+        twoHandsReason: isTwoHands ? 'instrument_name' : undefined,
       })
     })
 
-    // Si hay más pentagramas físicos en el sistema que instrumentos nombrados,
-    // completar los pentagramas restantes con nombres de atril
-    if (parts.length < maxStavesInAnySystem) {
-      for (let s = parts.length + 1; s <= maxStavesInAnySystem; s++) {
+    // Calcular cuántos pentagramas cubren ya las partes nombradas (una parte a 2 manos cubre 2 pentagramas)
+    const coveredStaves = parts.reduce((sum, p) => sum + (p.staffCount || 1), 0)
+    if (coveredStaves < maxStavesInAnySystem) {
+      for (let s = coveredStaves + 1; s <= maxStavesInAnySystem; s++) {
         parts.push({
-          name: `Atril ${s}`,
-          partOrder: s,
+          name: `Atril ${parts.length + 1}`,
+          partOrder: parts.length + 1,
           deskCount: 1,
+          staffCount: 1,
         })
       }
     }
   } else if (maxStavesInAnySystem > 1) {
-    // Partitura multi-pentagrama sin texto OCR explícito (ej. escaneo o imagen pura)
+    // Partitura multi-pentagrama sin texto OCR explícito ni llave detectada
     if (maxStavesInAnySystem === 2) {
-      parts.push({ name: 'Voz / Melodía', partOrder: 1, deskCount: 1 })
-      parts.push({ name: 'Acompañamiento / Bajo', partOrder: 2, deskCount: 1 })
+      parts.push({ name: 'Voz / Melodía', partOrder: 1, deskCount: 1, staffCount: 1 })
+      parts.push({ name: 'Acompañamiento / Bajo', partOrder: 2, deskCount: 1, staffCount: 1 })
     } else if (maxStavesInAnySystem === 4) {
-      parts.push({ name: 'Violín I', partOrder: 1, deskCount: 1 })
-      parts.push({ name: 'Violín II', partOrder: 2, deskCount: 1 })
-      parts.push({ name: 'Viola', partOrder: 3, deskCount: 1 })
-      parts.push({ name: 'Violonchelo', partOrder: 4, deskCount: 1 })
+      parts.push({ name: 'Violín I', partOrder: 1, deskCount: 1, staffCount: 1 })
+      parts.push({ name: 'Violín II', partOrder: 2, deskCount: 1, staffCount: 1 })
+      parts.push({ name: 'Viola', partOrder: 3, deskCount: 1, staffCount: 1 })
+      parts.push({ name: 'Violonchelo', partOrder: 4, deskCount: 1, staffCount: 1 })
     } else {
       for (let s = 1; s <= maxStavesInAnySystem; s++) {
         parts.push({
           name: `Instrumento ${s}`,
           partOrder: s,
           deskCount: 1,
+          staffCount: 1,
         })
       }
     }
@@ -128,18 +201,53 @@ export function analyzeScore(input: AnalyzeScoreInput): ScoreAnalysisResult {
       name: 'Todos',
       partOrder: 1,
       deskCount: 1,
+      staffCount: 1,
     })
   }
 
   const isMultiInstrumental = parts.length > 1
 
-  // Asociar cada pentagrama visual a su parte / instrumento correspondiente
+  // Asociar cada pentagrama visual a su parte / instrumento correspondiente.
+  // Para partes de 2 manos (Gran Pentagrama), fusionar ambos pentagramas en una única caja unificada (Sol + Fa).
   for (const page of detectedPages) {
     for (const sys of page.systems) {
-      sys.staves.forEach((staff, sIdx) => {
-        const assignedPart = parts[sIdx] || parts[parts.length - 1]
-        staff.partName = assignedPart.name
-      })
+      const mergedStaves: typeof sys.staves = []
+      let cursor = 0
+      for (let pIdx = 0; pIdx < parts.length && cursor < sys.staves.length; pIdx++) {
+        const part = parts[pIdx]
+        const span = Math.max(1, part.staffCount || 1)
+        const group = sys.staves.slice(cursor, cursor + span)
+        cursor += span
+        if (group.length === 0) continue
+
+        if (group.length === 1) {
+          mergedStaves.push({
+            ...group[0],
+            staffOrder: pIdx + 1,
+            partName: part.name,
+            instrumentGuess: part.instrumentCode,
+          })
+        } else {
+          const topY = Math.min(...group.map((g) => g.bboxY))
+          const bottomY = Math.max(...group.map((g) => g.bboxY + g.bboxH))
+          const leftX = Math.min(...group.map((g) => g.bboxX))
+          const rightX = Math.max(...group.map((g) => g.bboxX + g.bboxW))
+          const avgConf = group.reduce((acc, g) => acc + g.confidence, 0) / group.length
+          mergedStaves.push({
+            staffOrder: pIdx + 1,
+            bboxX: leftX,
+            bboxY: topY,
+            bboxW: rightX - leftX,
+            bboxH: bottomY - topY,
+            partName: part.name,
+            instrumentGuess: part.instrumentCode,
+            confidence: avgConf,
+          })
+        }
+      }
+      if (mergedStaves.length > 0) {
+        sys.staves = mergedStaves
+      }
     }
   }
 

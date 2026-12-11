@@ -16,6 +16,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@music-flow/score-analysis": "workspace:*",
     "@supabase/supabase-js": "^2.117.2"
   },
   "devDependencies": {

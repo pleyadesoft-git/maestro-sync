@@ -117,6 +117,67 @@ export function detectStaffLines(buf: PixelBuffer): StaffLineGroup[] {
 }
 
 /**
+ * Detecta visualmente si dos pentagramas consecutivos están unidos por una llave/brace `{`
+ * o barra de sistema continua en el margen izquierdo (típico de Piano, Arpa, Órgano, Acordeón,
+ * o Guitarra escrita en doble pentagrama para mano derecha + mano izquierda).
+ */
+export function detectGrandStaffBrace(
+  buf: PixelBuffer,
+  upperStaff: StaffLineGroup,
+  lowerStaff: StaffLineGroup
+): boolean {
+  const { width, height } = buf
+  if (width < 40 || height < 40) return false
+  const gapTop = upperStaff.bottomY + 1
+  const gapBottom = lowerStaff.topY - 1
+  const gapHeight = gapBottom - gapTop
+  if (gapHeight <= 2) return false
+
+  // En un Gran Pentagrama la separación suele estar entre 2x y 10x el interlineado
+  const avgSpacing = (upperStaff.lineSpacing + lowerStaff.lineSpacing) / 2
+  if (gapHeight > avgSpacing * 11) return false
+
+  const gray = getGrayscale(buf)
+  const DARK_THRESHOLD = 165
+
+  // Escanear el margen izquierdo (entre 1% y 16% del ancho de la página) buscando continuidad vertical
+  // a través del espacio entre el pentagrama superior e inferior (la llave `{` o barra inicial)
+  const scanStartX = Math.max(0, Math.floor(width * 0.01))
+  const scanEndX = Math.min(width - 1, Math.floor(width * 0.16))
+
+  let bestColumnCoverage = 0
+  let braceZoneRowsWithInk = 0
+
+  for (let y = gapTop; y <= gapBottom; y++) {
+    const rowOffset = y * width
+    let hasDarkInLeftMargin = false
+    for (let x = scanStartX; x <= scanEndX; x++) {
+      if (gray[rowOffset + x] < DARK_THRESHOLD) {
+        hasDarkInLeftMargin = true
+        break
+      }
+    }
+    if (hasDarkInLeftMargin) braceZoneRowsWithInk++
+  }
+
+  for (let x = scanStartX; x <= scanEndX; x++) {
+    let darkRows = 0
+    for (let y = gapTop; y <= gapBottom; y++) {
+      if (gray[y * width + x] < DARK_THRESHOLD) {
+        darkRows++
+      }
+    }
+    const coverage = darkRows / gapHeight
+    if (coverage > bestColumnCoverage) bestColumnCoverage = coverage
+  }
+
+  const rowContinuity = braceZoneRowsWithInk / gapHeight
+  // Una llave `{` curva cubre casi todas las filas en el margen izquierdo (rowContinuity >= 0.72)
+  // y/o una barra de sistema vertical cubre >= 65% de una misma columna en el espacio entre claves
+  return rowContinuity >= 0.72 || bestColumnCoverage >= 0.65
+}
+
+/**
  * Detecta barras de compás dentro de un sistema usando Proyección Vertical (VPP)
  */
 export function detectBarLines(
@@ -322,6 +383,14 @@ export function analyzePageImage(
     const sysConf = staffGroup.reduce((acc, st) => acc + st.confidence, 0) / staffGroup.length
     totalConfidence += sysConf
 
+    // Detectar si los 2 pentagramas del sistema (o los 2 inferiores en un sistema de 3) están unidos por llave `{`
+    let hasGrandStaffBrace = false
+    if (staffGroup.length === 2) {
+      hasGrandStaffBrace = detectGrandStaffBrace(buf, staffGroup[0], staffGroup[1])
+    } else if (staffGroup.length === 3) {
+      hasGrandStaffBrace = detectGrandStaffBrace(buf, staffGroup[1], staffGroup[2])
+    }
+
     systems.push({
       systemOrder: sIdx + 1,
       measureStart: currentMeasure,
@@ -332,6 +401,7 @@ export function analyzePageImage(
       bboxH,
       staves,
       measures,
+      hasGrandStaffBrace,
       confidence: sysConf,
     })
 

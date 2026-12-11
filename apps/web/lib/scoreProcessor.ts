@@ -1,6 +1,12 @@
 'use client'
 
-import { analyzeScore, parseMusicXml, type ScoreAnalysisResult, type PixelBuffer } from '@music-flow/score-analysis'
+import {
+  analyzeScore,
+  normalizeAndValidateMusicXml,
+  parseMusicXml,
+  type ScoreAnalysisResult,
+  type PixelBuffer,
+} from '@music-flow/score-analysis'
 
 export interface ProcessedScoreOutput {
   analysis: ScoreAnalysisResult
@@ -11,6 +17,126 @@ export interface ProcessedScoreOutput {
     height: number
   }>
   fileType: 'pdf' | 'image' | 'musicxml'
+  musicXmlContent?: string
+}
+
+/**
+ * Descomprime un buffer DEFLATE raw usando la Web Streams API nativa (DecompressionStream).
+ */
+async function inflateRaw(compressed: Uint8Array): Promise<Uint8Array> {
+  const ds = new DecompressionStream('deflate-raw')
+  const writer = ds.writable.getWriter()
+  const copy = new Uint8Array(compressed.byteLength)
+  copy.set(compressed)
+  await writer.write(copy)
+  await writer.close()
+  const chunks: Uint8Array[] = []
+  const reader = ds.readable.getReader()
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    if (value) chunks.push(value)
+  }
+  const totalLen = chunks.reduce((sum, c) => sum + c.byteLength, 0)
+  const out = new Uint8Array(totalLen)
+  let offset = 0
+  for (const c of chunks) {
+    out.set(c, offset)
+    offset += c.byteLength
+  }
+  return out
+}
+
+/**
+ * Extrae las entradas de un archivo ZIP (.mxl) leyendo el Central Directory
+ * sin dependencias externas (soporta Stored método 0 y Deflate método 8).
+ */
+async function extractZipEntries(buffer: ArrayBuffer): Promise<Map<string, Uint8Array>> {
+  const view = new DataView(buffer)
+  const bytes = new Uint8Array(buffer)
+  const decoder = new TextDecoder('utf-8')
+  const entries = new Map<string, Uint8Array>()
+
+  // Localizar End of Central Directory (EOCD: 0x06054b50) desde el final
+  let eocdOffset = -1
+  const minOffset = Math.max(0, bytes.byteLength - 65557)
+  for (let i = bytes.byteLength - 22; i >= minOffset; i--) {
+    if (view.getUint32(i, true) === 0x06054b50) {
+      eocdOffset = i
+      break
+    }
+  }
+  if (eocdOffset === -1) {
+    throw new Error('Invalid .mxl ZIP archive (EOCD not found).')
+  }
+
+  const totalEntries = view.getUint16(eocdOffset + 10, true)
+  let cdOffset = view.getUint32(eocdOffset + 16, true)
+
+  for (let idx = 0; idx < totalEntries; idx++) {
+    if (view.getUint32(cdOffset, true) !== 0x02014b50) break
+    const method = view.getUint16(cdOffset + 10, true)
+    const compressedSize = view.getUint32(cdOffset + 20, true)
+    const nameLen = view.getUint16(cdOffset + 28, true)
+    const extraLen = view.getUint16(cdOffset + 30, true)
+    const commentLen = view.getUint16(cdOffset + 32, true)
+    const localHeaderOffset = view.getUint32(cdOffset + 42, true)
+
+    const name = decoder.decode(bytes.subarray(cdOffset + 46, cdOffset + 46 + nameLen))
+    cdOffset += 46 + nameLen + extraLen + commentLen
+
+    if (name.endsWith('/')) continue
+    if (view.getUint32(localHeaderOffset, true) !== 0x04034b50) continue
+
+    const localNameLen = view.getUint16(localHeaderOffset + 26, true)
+    const localExtraLen = view.getUint16(localHeaderOffset + 28, true)
+    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen
+    const slice = bytes.subarray(dataStart, dataStart + compressedSize)
+
+    if (method === 0) {
+      entries.set(name, slice)
+    } else if (method === 8) {
+      entries.set(name, await inflateRaw(slice))
+    }
+  }
+
+  return entries
+}
+
+/**
+ * Extrae el contenido XML principal desde un archivo comprimido .mxl (MusicXML ZIP)
+ * siguiendo la especificación META-INF/container.xml.
+ */
+async function extractXmlFromMxl(file: File): Promise<string> {
+  const entries = await extractZipEntries(await file.arrayBuffer())
+  const decoder = new TextDecoder('utf-8')
+
+  // 1. Buscar META-INF/container.xml para resolver el rootfile oficial
+  for (const [name, data] of entries.entries()) {
+    if (name.toLowerCase() === 'meta-inf/container.xml') {
+      const containerXml = decoder.decode(data)
+      const rootfileMatch = containerXml.match(/<rootfile\b[^>]*full-path=["']([^"']+)["']/i)
+      if (rootfileMatch?.[1]) {
+        const targetData = entries.get(rootfileMatch[1])
+        if (targetData) {
+          return decoder.decode(targetData)
+        }
+      }
+    }
+  }
+
+  // 2. Fallback: primer archivo .musicxml o .xml fuera de META-INF/
+  for (const [name, data] of entries.entries()) {
+    if (!/^META-INF\//i.test(name) && /\.(musicxml|xml)$/i.test(name)) {
+      return decoder.decode(data)
+    }
+  }
+
+  throw new Error(
+    isEnglishLocale()
+      ? 'Could not find a valid MusicXML document inside the .mxl archive.'
+      : 'No se encontró un documento MusicXML válido dentro del archivo .mxl.'
+  )
 }
 
 /**
@@ -45,14 +171,25 @@ export async function processScoreFile(
   }
 
   const fileName = file.name.toLowerCase()
-  const isMusicXml = fileName.endsWith('.musicxml') || fileName.endsWith('.xml')
+  const isMxl = fileName.endsWith('.mxl') || file.type === 'application/vnd.recordare.musicxml'
+  const isMusicXml = isMxl || fileName.endsWith('.musicxml') || fileName.endsWith('.xml')
   const isPdf = file.type === 'application/pdf' || fileName.endsWith('.pdf')
   const isImage = file.type.startsWith('image/') || /\.(png|jpe?g|webp)$/i.test(fileName)
 
-  // 1. MUSICXML: Análisis exacto y directo
+  // 1. MUSICXML / MXL: Análisis exacto y directo (descomprimiendo .mxl y normalizando para OSMD)
   if (isMusicXml) {
     onProgress?.(msg.analyzingXml, 40)
-    const xmlContent = await file.text()
+    const rawXmlContent = isMxl ? await extractXmlFromMxl(file) : await file.text()
+    const normalized = normalizeAndValidateMusicXml(rawXmlContent)
+    if (!normalized.isValid) {
+      throw new Error(
+        normalized.warnings[0] ||
+          (isEn
+            ? 'The MusicXML file is invalid or contains no readable measures.'
+            : 'El archivo MusicXML no es válido o no contiene compases legibles.')
+      )
+    }
+    const xmlContent = normalized.musicXml
     const analysis = parseMusicXml(xmlContent)
     onProgress?.(msg.done, 100)
 
@@ -60,6 +197,7 @@ export async function processScoreFile(
       analysis,
       pageImages: [],
       fileType: 'musicxml',
+      musicXmlContent: xmlContent,
     }
   }
 

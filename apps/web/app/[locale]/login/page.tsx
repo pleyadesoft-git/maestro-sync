@@ -34,7 +34,7 @@ import {
 import { CopyrightNotice } from '../../components/CopyrightNotice'
 import LanguageSwitcher from '../../components/LanguageSwitcher'
 
-type AuthMode = 'login' | 'register' | 'confirm_pending'
+type AuthMode = 'login' | 'register' | 'confirm_pending' | 'forgot_password' | 'reset_sent'
 type SelectedTier = 'free' | 'solo' | 'band' | 'orchestra'
 
 function getCourtesyTierBaseName(planCode: string, fallbackPlanName: string): string {
@@ -89,7 +89,11 @@ export default function LoginPage({ params }: { params: Promise<{ locale: string
       : `/${locale}/library`
 
   const [mode, setMode] = useState<AuthMode>(
-    modeParam === 'register' || Boolean(codeParam) ? 'register' : 'login'
+    modeParam === 'forgot'
+      ? 'forgot_password'
+      : modeParam === 'register' || Boolean(codeParam)
+        ? 'register'
+        : 'login'
   )
   const [registerMethod, setRegisterMethod] = useState<'passkey' | 'password'>('passkey')
   const [fullName, setFullName] = useState('')
@@ -544,6 +548,67 @@ export default function LoginPage({ params }: { params: Promise<{ locale: string
     }
   }
 
+  // --- Recuperación de contraseña (Forgot Password) ---
+  const handlePasswordResetRequest = async (e?: React.FormEvent<HTMLFormElement>) => {
+    if (e) {
+      e.preventDefault()
+      const form = e.currentTarget
+      if (!form.checkValidity()) {
+        const firstInvalid = form.querySelector(':invalid') as HTMLElement | null
+        if (firstInvalid) {
+          firstInvalid.focus()
+          firstInvalid.setAttribute('aria-invalid', 'true')
+        }
+        return
+      }
+    }
+
+    const trimmedEmail = email.trim()
+    if (!trimmedEmail || !trimmedEmail.includes('@')) {
+      setErrorMessage(t('forgotEmailRequired'))
+      return
+    }
+
+    if (mode === 'reset_sent' && (resendCooldown > 0 || resendLoading)) return
+
+    setErrorMessage(null)
+    setInfoMessage(null)
+    if (mode === 'reset_sent') {
+      setResendLoading(true)
+    } else {
+      setLoading(true)
+    }
+
+    try {
+      const supabase = createBrowserClient()
+      const redirectTo =
+        typeof window !== 'undefined'
+          ? `${window.location.origin}/${locale}/auth/reset-password`
+          : undefined
+
+      const { error } = await supabase.auth.resetPasswordForEmail(trimmedEmail, {
+        redirectTo,
+      })
+
+      if (error) {
+        setErrorMessage(friendlyAuthError(error.message))
+        return
+      }
+
+      setResendCooldown(60)
+      if (mode === 'reset_sent') {
+        setInfoMessage(t('resetResentSuccess'))
+      } else {
+        setMode('reset_sent')
+      }
+    } catch (err: any) {
+      setErrorMessage(friendlyAuthError(err?.message || t('forgotSendError')))
+    } finally {
+      setLoading(false)
+      setResendLoading(false)
+    }
+  }
+
   // --- Reenvío de Correo de Confirmación ---
   const handleResendConfirmation = async () => {
     if (resendCooldown > 0 || resendLoading) return
@@ -682,8 +747,140 @@ export default function LoginPage({ params }: { params: Promise<{ locale: string
           </span>
         </div>
 
-        {/* ================= VISTA: CONFIRMACIÓN PENDIENTE ================= */}
-        {mode === 'confirm_pending' ? (
+        {/* ================= VISTA: CONFIRMACIÓN PENDIENTE / RECUPERACIÓN ================= */}
+        {mode === 'forgot_password' ? (
+          <Card className="border-amber-500/20 shadow-2xl shadow-amber-950/20">
+            <CardHeader className="text-center">
+              <div className="mx-auto w-12 h-12 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400 mb-3">
+                <Lock className="w-6 h-6" />
+              </div>
+              <CardTitle className="text-2xl">{t('forgotTitle')}</CardTitle>
+              <CardDescription>{t('forgotDesc')}</CardDescription>
+            </CardHeader>
+
+            {errorMessage && (
+              <div
+                role="alert"
+                className="mb-4 flex items-start gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-300"
+              >
+                <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
+                <span>{errorMessage}</span>
+              </div>
+            )}
+
+            <form noValidate onSubmit={handlePasswordResetRequest} className="space-y-4">
+              <Input
+                label={t('emailLabel')}
+                type="email"
+                required
+                autoComplete="email"
+                placeholder={t('emailPlaceholder')}
+                value={email}
+                onChange={(e) => {
+                  setEmail(e.target.value)
+                  if (errorMessage) setErrorMessage(null)
+                }}
+                leftIcon={<Mail className="w-4 h-4" />}
+              />
+
+              <Button
+                type="submit"
+                variant="primary"
+                className="w-full h-12 text-sm font-semibold"
+                disabled={loading}
+              >
+                {loading ? t('forgotSending') : t('forgotSubmitBtn')}
+              </Button>
+
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => {
+                  setMode('login')
+                  setErrorMessage(null)
+                  setInfoMessage(null)
+                }}
+                className="w-full h-11 text-sm"
+              >
+                {t('backToLogin')}
+              </Button>
+            </form>
+          </Card>
+        ) : mode === 'reset_sent' ? (
+          <Card className="border-amber-500/20 shadow-2xl shadow-amber-950/20">
+            <div className="py-2 text-center space-y-6">
+              <div className="mx-auto w-16 h-16 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400">
+                <Mail className="w-8 h-8 animate-pulse" />
+              </div>
+
+              <div>
+                <h2 className="text-2xl font-bold text-slate-100">{t('resetSentTitle')}</h2>
+                <p className="mt-2 text-sm text-slate-400">{t('resetSentSubtitle')}</p>
+                <p className="text-base font-semibold text-amber-400 mt-1">{email}</p>
+              </div>
+
+              <div className="rounded-xl border border-amber-500/25 bg-amber-500/5 p-4 text-left text-xs text-slate-300 space-y-2">
+                <div className="flex items-center gap-2 font-semibold text-amber-400">
+                  <Info className="w-4 h-4 shrink-0" />
+                  <span>{t('resetInstructionsTitle')}</span>
+                </div>
+                <p>{t('resetStep1')}</p>
+                <p>
+                  {t('confirmStep2Prefix')}{' '}
+                  <strong>{t('confirmStep2Bold')}</strong>.
+                </p>
+              </div>
+
+              {errorMessage && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2.5 text-xs text-rose-300 text-left"
+                >
+                  <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
+                  <span>{errorMessage}</span>
+                </div>
+              )}
+
+              {infoMessage && (
+                <div
+                  role="status"
+                  className="flex items-start gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2.5 text-xs text-emerald-300 text-left"
+                >
+                  <CheckCircle2 className="w-4 h-4 mt-0.5 shrink-0" />
+                  <span>{infoMessage}</span>
+                </div>
+              )}
+
+              <div className="space-y-3 pt-2">
+                <Button
+                  type="button"
+                  variant="secondary"
+                  onClick={() => void handlePasswordResetRequest()}
+                  disabled={resendCooldown > 0 || resendLoading}
+                  className="w-full h-11 text-sm border-slate-700 hover:border-amber-500/50"
+                >
+                  <RefreshCw className={`w-4 h-4 mr-2 ${resendLoading ? 'animate-spin' : ''}`} />
+                  {resendCooldown > 0
+                    ? t('resendIn', { seconds: resendCooldown })
+                    : t('resendResetButton')}
+                </Button>
+
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => {
+                    setMode('login')
+                    setErrorMessage(null)
+                    setInfoMessage(null)
+                  }}
+                  className="w-full h-11 text-sm"
+                >
+                  <span>{t('backToLogin')}</span>
+                </Button>
+              </div>
+            </div>
+          </Card>
+        ) : mode === 'confirm_pending' ? (
           <Card className="border-amber-500/20 shadow-2xl shadow-amber-950/20">
             <div className="py-2 text-center space-y-6">
               <div className="mx-auto w-16 h-16 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400">
@@ -1292,6 +1489,22 @@ export default function LoginPage({ params }: { params: Promise<{ locale: string
                     hidePasswordLabel={t('hidePassword')}
                     passwordToggleWarning={t('passwordToggleWarning')}
                   />
+
+                  {mode === 'login' && (
+                    <div className="flex justify-end -mt-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMode('forgot_password')
+                          setErrorMessage(null)
+                          setInfoMessage(null)
+                        }}
+                        className="text-xs font-medium text-amber-400 hover:text-amber-300 transition-colors cursor-pointer"
+                      >
+                        {t('forgotPasswordLink')}
+                      </button>
+                    </div>
+                  )}
 
                   <Button
                     type="submit"

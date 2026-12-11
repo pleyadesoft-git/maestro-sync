@@ -5,7 +5,7 @@ import { ChevronLeft, ChevronRight, Loader2, AlertCircle } from 'lucide-react'
 import { cn } from './utils'
 import { HighlightOverlay } from './HighlightOverlay'
 import { MeasureIndicator, type MeasureIndicatorStyle } from './MeasureIndicator'
-import { OsmdScoreViewer } from './OsmdScoreViewer'
+import { OsmdScoreViewer, type OsmdLoadedScoreInfo } from './OsmdScoreViewer'
 
 export interface ScorePageData {
   id: string
@@ -26,6 +26,11 @@ export interface ScoreSystemData {
   bboxW: number
   bboxH: number
   instrument: string
+  measures?: Array<{
+    measureNumber: number
+    xStart: number
+    xEnd: number
+  }>
 }
 
 export interface MusicScoreSheetLabels {
@@ -69,6 +74,9 @@ export interface MusicScoreSheetProps {
   labels?: MusicScoreSheetLabels
   musicXml?: string | null
   musicXmlUrl?: string | null
+  onScoreLoaded?: (info: OsmdLoadedScoreInfo) => void
+  /** Modo presentación / enfoque en reproducción: oculta cabeceras y controles internos para maximizar viewport */
+  focusMode?: boolean
 }
 
 interface NormalizedBBox {
@@ -124,6 +132,8 @@ export function MusicScoreSheet({
   labels,
   musicXml,
   musicXmlUrl,
+  onScoreLoaded,
+  focusMode = false,
 }: MusicScoreSheetProps) {
   const uiLabels = {
     facsimile: labels?.facsimile ?? 'Facsímil',
@@ -222,13 +232,22 @@ export function MusicScoreSheet({
 
   const activeSystemOnCurrentPage = isSystemOnCurrentPage ? activeRealSystem : null
 
-  // Cálculo de caja del compás discreto dentro del pentagrama / sistema
+  // Cálculo de caja del compás discreto dentro del pentagrama / sistema (prioriza barras reales si existen)
   const activeMeasureBox = useMemo(() => {
     if (!activeSystemOnCurrentPage || activeMeasure == null) return null
-    const { measureStart, measureCount, bboxX, bboxY, bboxW, bboxH } = activeSystemOnCurrentPage
+    const { measureStart, measureCount, bboxX, bboxY, bboxW, bboxH, measures } = activeSystemOnCurrentPage
     const safeCount = Math.max(1, measureCount)
     if (activeMeasure < measureStart || activeMeasure >= measureStart + safeCount) {
       return null
+    }
+    const exactMeasure = measures?.find((m) => m.measureNumber === activeMeasure)
+    if (exactMeasure && exactMeasure.xEnd > exactMeasure.xStart) {
+      return {
+        bboxX: exactMeasure.xStart,
+        bboxY,
+        bboxW: Math.max(0.02, exactMeasure.xEnd - exactMeasure.xStart),
+        bboxH,
+      }
     }
     const offset = activeMeasure - measureStart
     const widthPerMeasure = bboxW / safeCount
@@ -326,7 +345,8 @@ export function MusicScoreSheet({
         className
       )}
     >
-      {/* Score Header — compact on mobile so it never steals the overlay coordinate space */}
+      {/* Score Header — hidden during focusMode (Play) to maximize viewport */}
+      {!focusMode && (
       <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between pb-2 sm:pb-3 border-b border-slate-800/80 mb-1 sm:mb-2 shrink-0">
         <div className="min-w-0">
           <div className="flex flex-col sm:flex-row sm:items-baseline gap-0.5 sm:gap-3">
@@ -396,9 +416,13 @@ export function MusicScoreSheet({
           </div>
         </div>
       </div>
+      )}
 
       {canShowRealPages ? (
-        <div className="flex-1 min-h-0 w-full relative flex flex-col items-center justify-center overflow-auto p-2 sm:p-4">
+        <div className={cn(
+          'flex-1 min-h-0 w-full relative flex flex-col items-center justify-center overflow-auto',
+          focusMode ? 'p-1' : 'p-2 sm:p-4'
+        )}>
           <div
             ref={pageContainerRef}
             className="relative inline-block max-w-full shadow-2xl rounded-lg overflow-hidden border border-slate-800 bg-white transition-transform duration-300"
@@ -439,7 +463,8 @@ export function MusicScoreSheet({
                 setImageError(true)
               }}
               className={cn(
-                'block max-w-full max-h-[calc(100vh-220px)] object-contain select-none pointer-events-none transition-opacity duration-200',
+                'block max-w-full object-contain select-none pointer-events-none transition-opacity duration-200',
+                focusMode ? 'max-h-[calc(100dvh-16px)]' : 'max-h-[calc(100vh-220px)]',
                 imageLoading ? 'opacity-0' : 'opacity-100'
               )}
             />
@@ -467,7 +492,7 @@ export function MusicScoreSheet({
             )}
           </div>
 
-          {pages && pages.length > 1 && (
+          {!focusMode && pages && pages.length > 1 && (
             <div className="mt-3 flex items-center gap-3 bg-slate-900/90 border border-slate-800 px-3 py-1.5 rounded-full text-xs text-slate-300 shadow-md shrink-0">
               <button
                 type="button"
@@ -535,7 +560,8 @@ export function MusicScoreSheet({
             deviceLayout={deviceLayout}
             darkMode={true}
             showCursor={true}
-            showControls={true}
+            showControls={!focusMode}
+            onScoreLoaded={onScoreLoaded}
             labels={{
               loading: uiLabels.loadingScore,
               activePart: uiLabels.activePart,

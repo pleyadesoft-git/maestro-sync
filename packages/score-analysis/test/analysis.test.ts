@@ -71,6 +71,41 @@ describe('MusicXML Parser', () => {
     assert.equal(result.playbackMap[0].to, 1)
     assert.equal(result.playbackMap[0].label, 'repeat')
   })
+
+  it('accurately counts measures with reordered attributes, pickup measures, entities, and metronome tempo', () => {
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+    <score-partwise version="4.0">
+      <work>
+        <work-title>Prelude &amp; Fugue</work-title>
+      </work>
+      <part-list>
+        <score-part id="P1">
+          <part-name>Piano</part-name>
+        </score-part>
+      </part-list>
+      <part id="P1">
+        <measure implicit="yes" number="0" width="120.5">
+          <attributes>
+            <time><beats>3</beats><beat-type>4</beat-type></time>
+          </attributes>
+          <direction>
+            <direction-type>
+              <metronome><beat-unit>quarter</beat-unit><per-minute>92</per-minute></metronome>
+            </direction-type>
+          </direction>
+        </measure>
+        <measure width="240.0" number="1"/>
+        <measure width="240.0" number="2"/>
+        <measure width="240.0" number="3"/>
+      </part>
+    </score-partwise>`
+
+    const result = parseMusicXml(xml)
+    assert.equal(result.title, 'Prelude & Fugue')
+    assert.equal(result.timeSignature, '3/4')
+    assert.equal(result.tempoBpm, 92)
+    assert.equal(result.totalMeasures, 4)
+  })
 })
 
 describe('Staff Detection Heuristics (HPP)', () => {

@@ -15,6 +15,8 @@ export interface DetectedTextMetadata {
   tempoBpm?: number
   timeSignature?: string
   detectedInstrumentNames: string[]
+  /** True si aparecen indicaciones de dos manos (m.d., m.i., r.h., l.h., Ped., mano izquierda/derecha, etc.) */
+  hasTwoHandsIndication?: boolean
   confidence: number
 }
 
@@ -44,7 +46,15 @@ const INSTRUMENT_PATTERNS: Array<{ pattern: RegExp; code: string; label: string 
   { pattern: /\b(tromb[oó]n|trombone|tbn\.?)\b/i, code: 'trombone', label: 'Trombón' },
   { pattern: /\b(tuba)\b/i, code: 'tuba', label: 'Tuba' },
   { pattern: /\b(timbales|timpani|timp\.?)\b/i, code: 'timpani', label: 'Timbales' },
-  { pattern: /\b(piano|pno\.?)\b/i, code: 'piano', label: 'Piano' },
+  { pattern: /\b(piano|pno\.?|klavier|pianoforte)\b/i, code: 'piano', label: 'Piano' },
+  { pattern: /\b(arpa|harp|harfe|harpe)\b/i, code: 'harp', label: 'Arpa' },
+  { pattern: /\b([oó]rgano|organ|orgel|orgue)\b/i, code: 'organ', label: 'Órgano' },
+  { pattern: /\b(guitarra|guitar|gitarre|guitare)\b/i, code: 'guitar', label: 'Guitarra' },
+  { pattern: /\b(acorde[oó]n|accordion|akkordeon)\b/i, code: 'accordion', label: 'Acordeón' },
+  { pattern: /\b(clavec[ií]n|harpsichord|cembalo)\b/i, code: 'harpsichord', label: 'Clavecín' },
+  { pattern: /\b(marimba)\b/i, code: 'marimba', label: 'Marimba' },
+  { pattern: /\b(celesta)\b/i, code: 'celesta', label: 'Celesta' },
+  { pattern: /\b(teclado|keyboard|synth(?:esizer)?)\b/i, code: 'piano', label: 'Teclado' },
   { pattern: /\b(soprano)\b/i, code: 'soprano', label: 'Soprano' },
   { pattern: /\b(alto|contralto)\b/i, code: 'alto', label: 'Contralto' },
   { pattern: /\b(tenor)\b/i, code: 'tenor', label: 'Tenor' },
@@ -146,7 +156,7 @@ export function detectMetadataFromText(
     }
   }
 
-  // 2. Detección de instrumentos en margen izquierdo (x < 25% del ancho)
+  // 2. Detección de instrumentos en margen izquierdo (x < 30% del ancho) y en la cabecera/título
   const leftMarginItems = cleanItems.filter((it) => it.x <= pageWidth * 0.3)
   for (const it of leftMarginItems) {
     for (const { pattern, label } of INSTRUMENT_PATTERNS) {
@@ -155,6 +165,20 @@ export function detectMetadataFromText(
       }
     }
   }
+
+  // También revisar cabecera (ej. "Sonata para Piano", "Preludio para Arpa", "Estudio para Guitarra")
+  for (const it of headerItems) {
+    for (const { pattern, label } of INSTRUMENT_PATTERNS) {
+      if (pattern.test(it.str)) {
+        detectedInstruments.add(label)
+      }
+    }
+  }
+
+  // Detectar indicaciones explícitas de dos manos (m.d. / m.i. / r.h. / l.h. / Ped. / mano derecha/izquierda)
+  const TWO_HANDS_CUE_REGEX =
+    /\b(m\.?\s*d\.?|m\.?\s*i\.?|m\.?\s*g\.?|m\.?\s*s\.?|r\.?\s*h\.?|l\.?\s*h\.?|mano\s+(derecha|izquierda)|right\s+hand|left\s+hand|ped\.?|una\s+corda|tre\s+corde|4\s+manos|four\s+hands)\b/i
+  const hasTwoHandsIndication = cleanItems.some((it) => TWO_HANDS_CUE_REGEX.test(it.str))
 
   // 3. Detección de Compás (ej. 4/4, 3/4, 2/4, 6/8, 12/8)
   for (const it of cleanItems) {
@@ -179,6 +203,7 @@ export function detectMetadataFromText(
     tempoBpm,
     timeSignature,
     detectedInstrumentNames: Array.from(detectedInstruments),
+    hasTwoHandsIndication,
     confidence: Math.min(1.0, conf),
   }
 }

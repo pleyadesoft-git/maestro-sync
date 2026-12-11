@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createServiceRoleClient, transcribeScorePagesToMusicXml } from '@music-flow/supabase/server'
+import { normalizeAndValidateMusicXml } from '@music-flow/score-analysis'
 
 export const maxDuration = 300
 
@@ -166,6 +167,8 @@ export async function POST(req: NextRequest) {
     const rawPages = formData.get('pages') as string | null
     const rawPlaybackMap = formData.get('playbackMap') as string | null
     const rawPageImages = formData.get('pageImages') as string | null
+    const preTranscribedMusicXml = ((formData.get('preTranscribedMusicXml') as string) || '').trim() || null
+    const preTranscribedProvider = ((formData.get('preTranscribedProvider') as string) || '').trim() || 'homr-tromr'
 
     if (!file || typeof file === 'string' || file.size === 0) {
       return NextResponse.json(
@@ -226,7 +229,21 @@ export async function POST(req: NextRequest) {
         .slice(0, 60) || 'score'
 
     uploadedFilePath = `${user.id}/${crypto.randomUUID()}/${slug}.${extension}`
-    const fileBuffer = Buffer.from(await file.arrayBuffer())
+    let fileBuffer: Buffer = Buffer.from(await file.arrayBuffer())
+
+    // Si el usuario subió MusicXML plano (.xml / .musicxml), normalizarlo antes de guardar para garantizar cursor OSMD limpio
+    if (isMusicXml && rawExtension !== 'mxl') {
+      const normalizedUpload = normalizeAndValidateMusicXml(fileBuffer.toString('utf-8'), {
+        title,
+        composer,
+        timeSignature,
+        tempoBpm: tempo,
+        instruments: parsedParts.map((p) => p.name).filter(Boolean),
+      })
+      if (normalizedUpload.isValid) {
+        fileBuffer = Buffer.from(normalizedUpload.musicXml, 'utf-8')
+      }
+    }
 
     const { error: uploadError } = await supabase.storage
       .from('scores')
@@ -480,9 +497,73 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // 9. Transcripción automática OMR con homr (PDF/imagen → MusicXML real para OSMD)
+    // 9. Transcripción automática OMR con homr (o reutilización directa del MusicXML ya verificado en Paso 2)
     let omrGenerated = false
-    if (!isMusicXml) {
+    if (!isMusicXml && preTranscribedMusicXml) {
+      try {
+        const normalizedPre = normalizeAndValidateMusicXml(preTranscribedMusicXml, {
+          title,
+          composer,
+          timeSignature,
+          tempoBpm: tempo,
+          instruments: parsedParts.map((p) => p.name).filter(Boolean),
+        })
+
+        if (normalizedPre.isValid && normalizedPre.measuresCount > 0) {
+          const xmlStoragePath = `${user.id}/${version.id}/omr-${slug}.musicxml`
+          const { error: xmlUploadErr } = await supabase.storage
+            .from('scores')
+            .upload(xmlStoragePath, Buffer.from(normalizedPre.musicXml, 'utf-8'), {
+              contentType: 'application/vnd.recordare.musicxml+xml',
+              upsert: true,
+            })
+
+          if (!xmlUploadErr) {
+            const { data: xmlScoreRow } = await supabase
+              .from('scores')
+              .insert({
+                work_version_id: version.id,
+                owner_id: user.id,
+                file_path: xmlStoragePath,
+                file_type: 'musicxml',
+                page_count: totalPgCount,
+              })
+              .select('id')
+              .single()
+
+            if (xmlScoreRow) {
+              await Promise.all([
+                supabase
+                  .from('works')
+                  .update({ total_measures: normalizedPre.measuresCount })
+                  .eq('id', work.id),
+                supabase
+                  .from('work_versions')
+                  .update({ total_measures_override: normalizedPre.measuresCount })
+                  .eq('id', version.id),
+              ])
+              await supabase.from('omr_jobs').insert({
+                score_id: xmlScoreRow.id,
+                engine: `verified-preview:${preTranscribedProvider}`,
+                status: 'done',
+                raw_output: {
+                  pagesTranscribed: totalPgCount,
+                  measuresExtracted: normalizedPre.measuresCount,
+                  fixesApplied: normalizedPre.fixesApplied,
+                  warnings: normalizedPre.warnings,
+                },
+                completed_at: new Date().toISOString(),
+              })
+              omrGenerated = true
+            }
+          }
+        }
+      } catch (preOmrErr) {
+        console.warn('[upload] Error guardando MusicXML pre-verificado:', preOmrErr)
+      }
+    }
+
+    if (!isMusicXml && !omrGenerated) {
       try {
         const orderedDataUrls = rawPageImages
           ? (JSON.parse(rawPageImages) as Array<{ pageNumber: number; dataUrl: string }>)
@@ -528,6 +609,18 @@ export async function POST(req: NextRequest) {
               .single()
 
             if (xmlScoreRow) {
+              if (omrResult.measuresExtracted > 0) {
+                await Promise.all([
+                  supabase
+                    .from('works')
+                    .update({ total_measures: omrResult.measuresExtracted })
+                    .eq('id', work.id),
+                  supabase
+                    .from('work_versions')
+                    .update({ total_measures_override: omrResult.measuresExtracted })
+                    .eq('id', version.id),
+                ])
+              }
               await supabase.from('omr_jobs').insert({
                 score_id: xmlScoreRow.id,
                 engine: `vision-ai:${omrResult.providerUsed}`,

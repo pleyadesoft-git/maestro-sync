@@ -9,6 +9,7 @@ import {
   type ScorePageData,
   type ScoreSystemData,
   type MeasureIndicatorStyle,
+  type OsmdLoadedScoreInfo,
 } from '@music-flow/ui'
 import { usePlaybackStore, useSessionStore, type RehearsalMark } from '@music-flow/stores'
 import { createBrowserClient } from '@music-flow/supabase'
@@ -223,6 +224,7 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
   const [scoreSystems, setScoreSystems] = useState<ScoreSystemData[]>(FALLBACK_SYSTEMS)
   const [musicXmlUrl, setMusicXmlUrl] = useState<string | null>(null)
   const [musicXmlText, setMusicXmlText] = useState<string | null>(null)
+  const [osmdInstruments, setOsmdInstruments] = useState<string[]>([])
   const [channelStatus, setChannelStatus] = useState<string | null>(null)
   const [totalMeasures, setTotalMeasures] = useState<number | null>(null)
   const [connectedUsers, setConnectedUsers] = useState<PresenceInfo[]>([])
@@ -252,6 +254,7 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
   const [targetInstrumentForUser, setTargetInstrumentForUser] = useState<Record<string, string>>({})
   const [isReassigning, setIsReassigning] = useState(false)
 
+  const sessionRootRef = useRef<HTMLElement | null>(null)
   const channelRef = useRef<ReturnType<typeof supabase.channel> | null>(null)
   const anchorRef = useRef<PlaybackAnchor | null>(null)
   const rafRef = useRef<number | null>(null)
@@ -312,11 +315,33 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
     isDirectorRef.current = isDirector
   }, [isDirector])
 
-  // Catálogo dinámico de atriles presentes en la obra actual
+  // Catálogo dinámico de atriles presentes en la obra actual (prioriza instrumentos reales de OSMD/MusicXML si existen)
   const availableInstruments = useMemo(() => {
+    if (osmdInstruments.length > 0) {
+      return osmdInstruments
+    }
     const unique = Array.from(new Set(scoreSystems.map((s) => s.instrument))).filter(Boolean)
     return unique.length > 0 ? unique : ['Violín I', 'Violín II', 'Viola', 'Violonchelo']
-  }, [scoreSystems])
+  }, [osmdInstruments, scoreSystems])
+
+  const handleOsmdScoreLoaded = useCallback((info: OsmdLoadedScoreInfo) => {
+    if (info.totalMeasures > 0) {
+      setTotalMeasures(info.totalMeasures)
+      totalMeasuresRef.current = info.totalMeasures
+    }
+    if (info.instruments && info.instruments.length > 0) {
+      const names = Array.from(
+        new Set(info.instruments.map((inst) => inst.name.trim()).filter(Boolean))
+      )
+      if (names.length > 0) {
+        setOsmdInstruments(names)
+        if (!names.some((n) => instrumentsMatch(n, selectedInstRef.current))) {
+          setSelectedInst(names[0])
+          selectedInstRef.current = names[0]
+        }
+      }
+    }
+  }, [])
 
   // Localizar el sistema que abarca el compás, respetando prioritariamente el instrumento elegido
   const findSystemIndex = (measure: number, instrument: string, systemsOverride?: ScoreSystemData[]) => {
@@ -388,7 +413,14 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
         throw new Error(json.error || 'No se pudo generar el MusicXML.')
       }
 
+      if (json.musicXml) {
+        setMusicXmlText(json.musicXml)
+      }
       setMusicXmlUrl(json.musicXmlUrl)
+      if (typeof json.measuresExtracted === 'number' && json.measuresExtracted > 0) {
+        setTotalMeasures(json.measuresExtracted)
+        totalMeasuresRef.current = json.measuresExtracted
+      }
       setScoreViewMode('digital')
       setNotification(
         locale === 'en'
@@ -606,7 +638,8 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
           Boolean(s.file_path?.endsWith('.mxl'))
 
         const xmlScoreRecord = (allScores ?? []).find(isXmlRecord) ?? null
-        const scoreRecord = (allScores ?? []).find((s) => !isXmlRecord(s)) ?? xmlScoreRecord
+        const facsimileScoreRecord = (allScores ?? []).find((s) => !isXmlRecord(s)) ?? null
+        const scoreRecord = facsimileScoreRecord ?? xmlScoreRecord
 
         const work = version?.works as any
         const effectiveTimeSignature = work?.time_signature || '4/4'
@@ -700,11 +733,11 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
           }
         }
 
-        if (scoreRecord) {
+        if (facsimileScoreRecord) {
           const { data: rawPages } = await supabase
             .from('score_pages')
             .select('id, score_id, page_number, image_path, width_px, height_px')
-            .eq('score_id', scoreRecord.id)
+            .eq('score_id', facsimileScoreRecord.id)
             .order('page_number', { ascending: true })
 
           if (rawPages && rawPages.length > 0) {
@@ -795,7 +828,8 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
               .from('score_systems')
               .select(
                 `id, score_page_id, system_order, measure_start, measure_count, bbox_x, bbox_y, bbox_w, bbox_h,
-                 instruments ( code )`
+                 instruments ( code ),
+                 score_measures ( measure_number, x_start, x_end )`
               )
               .in('score_page_id', pageIds)
               .order('system_order', { ascending: true })
@@ -808,6 +842,16 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
               const instLabel = instCode
                 ? INSTRUMENT_CODE_TO_LABEL[instCode] || instCode
                 : 'Piano'
+              const sysMeasures = Array.isArray(sys.score_measures)
+                ? sys.score_measures
+                    .map((m: any) => ({
+                      measureNumber: Number(m.measure_number),
+                      xStart: Number(m.x_start),
+                      xEnd: Number(m.x_end),
+                    }))
+                    .filter((m: any) => Number.isFinite(m.measureNumber) && m.xEnd > m.xStart)
+                    .sort((a: any, b: any) => a.measureNumber - b.measureNumber)
+                : undefined
               loadedSystems.push({
                 id: sys.id,
                 scorePageId: sys.score_page_id,
@@ -819,6 +863,7 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
                 bboxW: Number(sys.bbox_w ?? 0.92),
                 bboxH: Number(sys.bbox_h ?? 0.16),
                 instrument: instLabel,
+                measures: sysMeasures && sysMeasures.length > 0 ? sysMeasures : undefined,
               })
             }
           }
@@ -1226,8 +1271,31 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
     [setRehearsalMarks]
   )
 
+  const isPlayingFocusMode = status === 'playing' && !isHoldingFermata
+
+  // Al salir del modo reproducción (Pausa / Stop / Fin / Calderón), salir automáticamente de pantalla completa
+  useEffect(() => {
+    if (isPlayingFocusMode) return
+    if (typeof document !== 'undefined' && document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {
+        /* ignore */
+      })
+    }
+  }, [isPlayingFocusMode])
+
   const handlePlay = () => {
     if (!isDirector) return
+    // Maximizar ventana/viewport con Fullscreen API (si el navegador lo permite)
+    try {
+      const targetEl = sessionRootRef.current || document.documentElement
+      if (targetEl && !document.fullscreenElement && typeof targetEl.requestFullscreen === 'function') {
+        void targetEl.requestFullscreen().catch(() => {
+          /* fallback: la UI igualmente ocupa 100dvh x 100vw sin controles */
+        })
+      }
+    } catch {
+      /* ignore */
+    }
     const targetMeasure =
       status === 'stopped' || status === 'ended'
         ? 1
@@ -1243,6 +1311,11 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
 
   const handlePause = () => {
     if (!isDirector) return
+    if (typeof document !== 'undefined' && document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {
+        /* ignore */
+      })
+    }
     void broadcastPlayback({
       status: 'paused',
       tempoBpm,
@@ -1483,8 +1556,12 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
   const activeSystem = scoreSystems[activeSystemIndex]
 
   return (
-    <main className="h-dvh min-h-0 bg-slate-950 flex flex-col text-slate-100 select-none overflow-hidden">
-      {/* Top Stand Navbar */}
+    <main
+      ref={sessionRootRef}
+      className="h-dvh min-h-0 bg-slate-950 flex flex-col text-slate-100 select-none overflow-hidden"
+    >
+      {/* Top Stand Navbar — oculto durante la reproducción para maximizar viewport */}
+      {!isPlayingFocusMode && (
       <header className="h-14 sm:h-16 shrink-0 border-b border-slate-800 bg-slate-900/90 backdrop-blur-md px-3 sm:px-6 flex items-center justify-between z-20">
         <div className="flex items-center gap-4">
           <Link
@@ -1722,8 +1799,10 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
           </div>
         </div>
       </header>
+      )}
 
-      {/* Rehearsal Marks Navigation & Sync Bar */}
+      {/* Rehearsal Marks Navigation & Sync Bar — oculto durante la reproducción */}
+      {!isPlayingFocusMode && (
       <RehearsalMarksBar
         marks={rehearsalMarks}
         currentMeasure={currentMeasure}
@@ -1733,10 +1812,21 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
         onJumpToMeasure={handleSeek}
         onUpdateMarks={handleUpdateRehearsalMarks}
       />
+      )}
 
-      {/* Main Music Sheet Stand View */}
-      <div className="flex-1 relative min-h-0 bg-slate-950 p-2 sm:p-4 flex items-center justify-center overflow-hidden">
-        <div className="max-w-4xl w-full h-full bg-slate-900/90 border border-slate-800 rounded-2xl relative p-2 sm:p-4 shadow-2xl flex flex-col overflow-hidden">
+      {/* Main Music Sheet Stand View — maximizado a 100% del viewport durante Play */}
+      <div
+        className={`flex-1 relative min-h-0 bg-slate-950 flex items-center justify-center overflow-hidden ${
+          isPlayingFocusMode ? 'p-0' : 'p-2 sm:p-4'
+        }`}
+      >
+        <div
+          className={`w-full h-full relative flex flex-col overflow-hidden ${
+            isPlayingFocusMode
+              ? 'max-w-none bg-slate-950 border-0 rounded-none p-0 sm:p-1 shadow-none'
+              : 'max-w-4xl bg-slate-900/90 border border-slate-800 rounded-2xl p-2 sm:p-4 shadow-2xl'
+          }`}
+        >
           {/* Indicador escénico de Calderón / Fermata (visible en todos los atriles sin ocultar el highlight) */}
           {isHoldingFermata && (
             <div
@@ -1770,7 +1860,10 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
             systems={scoreSystems}
             activePageNumber={activePageNumber}
             onPageChange={setActivePageNumber}
+            viewMode={scoreViewMode}
             onViewModeChange={setScoreViewMode}
+            onScoreLoaded={handleOsmdScoreLoaded}
+            focusMode={isPlayingFocusMode}
             deviceLayout={deviceLayout}
             measureIndicatorStyle={indicatorStyle}
             musicXml={musicXmlText}
@@ -1797,7 +1890,8 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
             }
           />
 
-          {/* Measure Progress Footer Badge */}
+          {/* Measure Progress Footer Badge — oculto durante Play */}
+          {!isPlayingFocusMode && (
           <div className="absolute bottom-3 right-3 sm:bottom-4 sm:right-6 z-10 bg-slate-950/80 backdrop-blur-md px-3 sm:px-4 py-1.5 sm:py-2 rounded-xl border border-slate-800 flex items-center gap-2 sm:gap-3 shadow-xl">
             <span className="text-[10px] sm:text-xs text-slate-400 uppercase tracking-wider font-semibold">
               {t('measureLabel')}
@@ -1809,10 +1903,25 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
               ) : null}
             </span>
           </div>
+          )}
         </div>
+
+        {/* Botón flotante único de Pausa durante el modo reproducción maximizado */}
+        {isPlayingFocusMode && isDirector && (
+          <button
+            type="button"
+            onClick={handlePause}
+            aria-label={t('pauseAria')}
+            title={t('pauseAria')}
+            className="fixed bottom-5 right-5 z-40 w-14 h-14 rounded-full bg-amber-500/95 hover:bg-amber-400 active:scale-95 text-slate-950 flex items-center justify-center shadow-2xl shadow-amber-500/35 ring-2 ring-amber-300/60 backdrop-blur-md transition-all cursor-pointer touch-manipulation"
+          >
+            <Pause className="w-7 h-7 fill-current" />
+          </button>
+        )}
       </div>
 
-      {/* Bottom Control Toolbar */}
+      {/* Bottom Control Toolbar — oculto durante la reproducción */}
+      {!isPlayingFocusMode && (
       <footer className="min-h-16 sm:min-h-20 shrink-0 border-t border-slate-800 bg-slate-900/95 backdrop-blur-md px-3 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2 sm:gap-3 z-20">
         {/* Sync Mode Toggle for Director */}
         <div className="flex items-center gap-2">
@@ -2089,6 +2198,7 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
           <span className="text-[10px] sm:text-xs text-slate-500">BPM</span>
         </div>
       </footer>
+      )}
 
       {/* Room Invite QR Modal */}
       <RoomInviteQrModal

@@ -58,6 +58,10 @@ export default function ConfirmPage({ params }: { params: Promise<{ locale: stri
         }
 
         if (data.user) {
+          if (type === 'recovery') {
+            router.replace(`/${locale}/auth/reset-password`)
+            return
+          }
           // Sincronizar perfil
           try {
             const { data: sessionData } = await supabase.auth.getSession()

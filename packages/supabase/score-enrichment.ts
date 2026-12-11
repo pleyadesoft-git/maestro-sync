@@ -19,6 +19,8 @@ export interface EnrichedScoreMetadata {
   tempoText?: string
   totalMeasures?: number
   instruments?: string[]
+  /** True si la partitura tiene llave `{` / Gran Pentagrama (dos manos: Piano, Arpa, Órgano, Guitarra a 2 pentagramas, etc.) */
+  isTwoHands?: boolean
 }
 
 export interface EnrichmentAttempt {
@@ -61,7 +63,8 @@ Extract ONLY what is printed/visible. Return STRICT JSON (no markdown) with thes
   "tempoText": string|null,         // e.g. "Allegro moderato"
   "tempoBpm": number|null,          // from metronome mark (♩ = 120). If only a tempo word, estimate typical BPM.
   "totalMeasures": number|null,     // the number of the LAST measure on the last page (measure numbers are printed at system starts). Null if unsure.
-  "instruments": string[]           // instrument/part names printed at the left of the staves
+  "instruments": string[],          // instrument/part names printed at the left of the staves. IMPORTANT: if two staves are joined by a curly brace "{" (Grand Staff / right hand + left hand, e.g. Piano, Harp, Organ, Accordion, or 2-staff Guitar), return ONE unified instrument name (e.g. ["Piano"] or ["Harp"]), NEVER split into "Right Hand" and "Left Hand".
+  "isTwoHands": boolean             // true if staves are joined by a curly brace "{" (Grand Staff for two hands) or contain two-hand indications (m.d., m.i., r.h., l.h., Ped.)
 }`
 
 const IMAGE_MAX_BYTES = 6 * 1024 * 1024
@@ -133,6 +136,7 @@ function sanitizeVisionOutput(json: any): EnrichedScoreMetadata {
     instruments: Array.isArray(json?.instruments)
       ? json.instruments.filter((i: unknown) => typeof i === 'string' && i.trim()).map((i: string) => i.trim()).slice(0, 40)
       : undefined,
+    isTwoHands: typeof json?.isTwoHands === 'boolean' ? json.isTwoHands : undefined,
   }
 }
 

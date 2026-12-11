@@ -3,6 +3,7 @@ import fs from 'fs'
 import os from 'os'
 import path from 'path'
 import { promisify } from 'util'
+import { normalizeAndValidateMusicXml } from '@music-flow/score-analysis'
 
 const execFileAsync = promisify(execFile)
 
@@ -27,16 +28,8 @@ export interface OmrTranscriptionResult {
   pagesTranscribed: number
   measuresExtracted: number
   detectedFifths: number | null
+  fixesApplied: string[]
   warnings: string[]
-}
-
-function escapeXml(str: string): string {
-  return (str || '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&apos;')
 }
 
 function parseDataUrl(dataUrl: string): Buffer | null {
@@ -62,42 +55,30 @@ function resolveUvBinary(bin: 'uv' | 'uvx'): string {
 function polishHomrMusicXml(
   rawXml: string,
   hints?: OmrTranscriptionInput['hints']
-): { musicXml: string; measuresExtracted: number; detectedFifths: number | null } {
-  let xml = rawXml.trim()
+): {
+  musicXml: string
+  isValid: boolean
+  measuresExtracted: number
+  detectedFifths: number | null
+  fixesApplied: string[]
+  warnings: string[]
+} {
+  const normalized = normalizeAndValidateMusicXml(rawXml, {
+    title: hints?.title,
+    composer: hints?.composer,
+    timeSignature: hints?.timeSignature,
+    tempoBpm: hints?.tempoBpm,
+    instruments: hints?.instruments,
+  })
 
-  // Reemplazar título si se pasó explícitamente en hints
-  if (hints?.title) {
-    const safeTitle = escapeXml(hints.title)
-    if (/<work-title>[\s\S]*?<\/work-title>/i.test(xml)) {
-      xml = xml.replace(/<work-title>[\s\S]*?<\/work-title>/i, `<work-title>${safeTitle}</work-title>`)
-    } else if (/<score-partwise[^>]*>/i.test(xml)) {
-      xml = xml.replace(/(<score-partwise[^>]*>)/i, `$1<work><work-title>${safeTitle}</work-title></work>`)
-    }
+  return {
+    musicXml: normalized.musicXml,
+    isValid: normalized.isValid,
+    measuresExtracted: normalized.measuresCount,
+    detectedFifths: normalized.detectedFifths,
+    fixesApplied: normalized.fixesApplied,
+    warnings: normalized.warnings,
   }
-
-  // Inyectar compositor si se pasó en hints y no estaba en <identification>
-  if (hints?.composer && !/<creator\s+type=["']composer["']/i.test(xml)) {
-    const safeComposer = escapeXml(hints.composer)
-    if (/<identification>/i.test(xml)) {
-      xml = xml.replace(
-        /<identification>/i,
-        `<identification><creator type="composer">${safeComposer}</creator>`
-      )
-    } else if (/<\/work>/i.test(xml)) {
-      xml = xml.replace(
-        /<\/work>/i,
-        `</work><identification><creator type="composer">${safeComposer}</creator></identification>`
-      )
-    }
-  }
-
-  const measureMatches = xml.match(/<measure\b[^>]*>/gi)
-  const measuresExtracted = measureMatches ? measureMatches.length : 0
-
-  const fifthsMatch = xml.match(/<fifths>(-?\d+)<\/fifths>/i)
-  const detectedFifths = fifthsMatch ? parseInt(fifthsMatch[1], 10) : null
-
-  return { musicXml: xml, measuresExtracted, detectedFifths }
 }
 
 /**
@@ -194,10 +175,19 @@ for idx, src in enumerate(sys.argv[2:]):
     }
 
     const rawXml = fs.readFileSync(mergedXmlPath, 'utf-8')
-    const { musicXml, measuresExtracted, detectedFifths } = polishHomrMusicXml(rawXml, input.hints)
+    const {
+      musicXml,
+      isValid,
+      measuresExtracted,
+      detectedFifths,
+      fixesApplied,
+      warnings: normWarnings,
+    } = polishHomrMusicXml(rawXml, input.hints)
 
-    if (measuresExtracted === 0) {
-      throw new Error('No se detectaron compases musicales válidos en el documento.')
+    if (!isValid || measuresExtracted === 0) {
+      throw new Error(
+        normWarnings[0] || 'No se detectaron compases musicales válidos en el documento.'
+      )
     }
 
     return {
@@ -206,7 +196,8 @@ for idx, src in enumerate(sys.argv[2:]):
       pagesTranscribed: pageFiles.length,
       measuresExtracted,
       detectedFifths,
-      warnings,
+      fixesApplied,
+      warnings: [...warnings, ...normWarnings],
     }
   } finally {
     try {

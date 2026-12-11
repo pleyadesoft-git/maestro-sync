@@ -178,15 +178,17 @@ export function OsmdScoreViewer({
     return null
   }, [musicXml, musicXmlUrl])
 
-  // Ajuste no intrusivo del elemento DOM del cursor nativo de OSMD (sin alterar su color ni geometría)
+  // Ajuste no intrusivo del elemento DOM del cursor nativo de OSMD
   const configureNativeCursorElement = useCallback((el: HTMLElement | null) => {
     if (!el) return
     el.style.pointerEvents = 'none'
     el.style.borderRadius = '4px'
+    el.style.zIndex = '1'
     el.style.transition = 'top 0.12s ease-out, left 0.12s ease-out, width 0.12s ease-out, height 0.12s ease-out'
   }, [])
 
-  // Posicionamiento exacto del cursor nativo de OSMD sobre el compás indicado + auto-scroll solo al cambiar de renglón
+  // Posicionamiento exacto del cursor nativo de OSMD (CursorType.CurrentArea) sobre el compás indicado
+  // sin disparar updates ni scrolls intermedios durante el recorrido del iterador.
   const positionCursorToMeasure = useCallback(
     (osmd: OpenSheetMusicDisplay, targetMeasure: number | null, allowScroll: boolean) => {
       if (!osmd.cursor) return
@@ -194,22 +196,45 @@ export function OsmdScoreViewer({
         osmd.cursor.hide()
         return
       }
+      const sourceMeasures = osmd.Sheet?.SourceMeasures ?? []
+      const totalSourceMeasures = sourceMeasures.length
       const measure = Math.max(1, targetMeasure ?? 1)
+      const targetIndex =
+        totalSourceMeasures > 0
+          ? Math.min(totalSourceMeasures - 1, measure - 1)
+          : measure - 1
+
       const cursor = osmd.cursor
       try {
+        // Ocultar temporalmente el cursor para evitar DOM updates y scrolls en cada paso intermedio
+        cursor.hidden = true
         cursor.reset()
-        let guard = 0
+
+        const maxSteps = Math.max(totalSourceMeasures * 6, 3500)
+        let steps = 0
+
         while (
           cursor.Iterator &&
           !cursor.Iterator.EndReached &&
-          ((cursor.Iterator.CurrentMeasure?.MeasureNumber ?? cursor.Iterator.CurrentMeasureIndex + 1) < measure) &&
-          guard < 3500
+          cursor.Iterator.CurrentMeasureIndex !== targetIndex &&
+          steps < maxSteps
         ) {
-          guard++
+          // Si no hay repeticiones que deban desenrollarse y ya pasamos el índice objetivo, detenernos
+          const curIdx = cursor.Iterator.CurrentMeasureIndex
+          if (curIdx > targetIndex && steps > 0) {
+            break
+          }
+          steps++
           cursor.nextMeasure()
         }
+
+        // Si el iterador llegó al final (p. ej. último compás o medidas ocultas), retroceder al último compás válido
+        if (cursor.Iterator?.EndReached && typeof cursor.previousMeasure === 'function') {
+          cursor.previousMeasure()
+        }
+
+        // Mostrar y actualizar el cursor nativo UNA sola vez en el compás exacto
         cursor.show()
-        cursor.update()
         configureNativeCursorElement(cursor.cursorElement)
 
         if (allowScroll && cursor.cursorElement) {
@@ -302,15 +327,15 @@ export function OsmdScoreViewer({
         drawMeasureNumbers: true,
         drawMeasureNumbersOnlyAtSystemStart: false,
         measureNumberInterval: 1,
-        followCursor: true,
+        followCursor: false,
         autoGenerateMultipleRestMeasuresFromRestMeasures: false,
         newSystemFromXML: true,
         cursorsOptions: [
           {
-            type: CursorType.CurrentArea, // Resaltado nativo de compás completo (cubre ambas claves Sol + Fa)
+            type: CursorType.CurrentArea, // Resaltado nativo de compás completo (cubre todas las claves del instrumento)
             color: '#f59e0b',             // Ámbar Stand-Ready
-            alpha: 0.28,
-            follow: true,
+            alpha: 0.32,
+            follow: false,
           },
         ],
       })

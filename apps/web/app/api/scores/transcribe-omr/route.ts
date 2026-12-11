@@ -28,6 +28,50 @@ export async function POST(req: NextRequest) {
       )
     }
 
+    const contentType = req.headers.get('content-type') || ''
+
+    // Modo C: Transcripción directa desde PDF binario enviado vía FormData en /upload (300 DPI exactos)
+    if (contentType.includes('multipart/form-data')) {
+      const formData = await req.formData()
+      const file = formData.get('file') as File | null
+      const rawHints = formData.get('hints') as string | null
+      let hints: any = undefined
+      if (rawHints) {
+        try {
+          hints = JSON.parse(rawHints)
+        } catch {
+          hints = undefined
+        }
+      }
+
+      if (!file || typeof file === 'string' || file.size === 0) {
+        return NextResponse.json(
+          { ok: false, error: 'Se requiere un archivo PDF o imagen válido para transcribir.' },
+          { status: 400 }
+        )
+      }
+
+      const fileBuffer = Buffer.from(await file.arrayBuffer())
+      const isPdf =
+        file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')
+
+      const result = await transcribeScorePagesToMusicXml(
+        isPdf
+          ? { pdfBuffer: fileBuffer, hints }
+          : {
+              images: [
+                `data:${file.type || 'image/png'};base64,${fileBuffer.toString('base64')}`,
+              ],
+              hints,
+            }
+      )
+
+      return NextResponse.json({
+        ok: true,
+        ...result,
+      })
+    }
+
     const body = await req.json().catch(() => ({}))
 
     // Modo A: Transcribir una versión existente en BD (workVersionId) y guardar el MusicXML en Storage

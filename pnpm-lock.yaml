@@ -245,6 +245,9 @@ importers:
 
   packages/supabase:
     dependencies:
+      '@music-flow/score-analysis':
+        specifier: workspace:*
+        version: link:../score-analysis
       '@supabase/supabase-js':
         specifier: ^2.117.2
         version: 2.117.2
