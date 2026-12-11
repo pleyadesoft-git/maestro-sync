@@ -78,7 +78,7 @@ export default function LiveDemoSection({ locale }: LiveDemoSectionProps) {
       isEn
         ? {
             liveBadge: 'Interactive Live Demo • No signup required',
-            demoTitle: 'Try it in 5 seconds — no account needed',
+            demoTitle: 'Try it in 30 seconds — no account needed',
             demoSubtitle:
               'Launch an ephemeral Director stand on this screen, scan the QR with your phone or tablet, and press Play to feel zero-drift real-time sync.',
             step1: '1. Scan QR on phone/tablet (Performer stand)',
@@ -146,7 +146,7 @@ export default function LiveDemoSection({ locale }: LiveDemoSectionProps) {
           }
         : {
             liveBadge: 'Demo Interactiva en Vivo • Sin registro',
-            demoTitle: 'Pruébalo en 5 segundos sin registrarte',
+            demoTitle: 'Pruébalo en 30 segundos sin registrarte',
             demoSubtitle:
               'Abre el atril de Director en esta pantalla, escanea el QR con tu teléfono o tablet y presiona Play para ver la sincronización milimétrica en vivo.',
             step1: '1. Escanea el QR con tu teléfono/tablet (Atril Ejecutante)',

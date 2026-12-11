@@ -1,15 +1,41 @@
 'use client'
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { OpenSheetMusicDisplay, CursorType } from 'opensheetmusicdisplay'
+import { OpenSheetMusicDisplay, CursorType, TransposeCalculator } from 'opensheetmusicdisplay'
 import { Loader2, AlertCircle, ZoomIn, ZoomOut, RotateCcw, Music, FileMusic } from 'lucide-react'
 import { cn } from './utils'
+
+export interface OsmdMeasureTiming {
+  measureNumber: number
+  beats: number
+  beatType: number
+  tempoBpm?: number
+}
+
+export interface OsmdInstrumentCue {
+  /** Compás (1-indexed) donde el músico retoma la obra */
+  entranceMeasure: number
+  /** Cantidad de compases consecutivos en silencio antes de esta entrada */
+  restLength: number
+  /** Compás (1-indexed) donde comienza la guía (1–2 compases antes de entrar) */
+  cueStartMeasure: number
+  /** Instrumento guía más prominente justo antes de la entrada */
+  cueInstrument: string
+  /** Primeras notas audibles del instrumento guía en el compás previo (ej. ['G4', 'B4', 'D5']) */
+  cueNotes: string[]
+}
 
 export interface OsmdLoadedScoreInfo {
   title?: string
   composer?: string
   instruments: Array<{ id: string; name: string }>
   totalMeasures: number
+  /** Mapa por nombre de instrumento: array booleano de longitud totalMeasures donde true = compás solo de silencio */
+  restMapByInstrument?: Record<string, boolean[]>
+  /** Mapa de compás (beats/beatType) y tempo por cada compás de la obra */
+  measureTimings?: OsmdMeasureTiming[]
+  /** Guías musicales ("Cues") automáticas por instrumento para preparar reintegraciones tras silencios */
+  cuesByInstrument?: Record<string, OsmdInstrumentCue[]>
 }
 
 export interface OsmdScoreViewerProps {
@@ -36,8 +62,12 @@ export interface OsmdScoreViewerProps {
   activeMeasure?: number | null
   /** Instrumento o voz seleccionada para filtrar el atril (o 'Todos'/'All' para partitura completa) */
   selectedInstrument?: string | null
+  /** Modo de visualización de atriles: 'part' (solo mi particella) o 'full_score' (partitura general / música de cámara) */
+  scoreDisplayMode?: 'part' | 'full_score'
   /** Nivel de zoom inicial (ej. 1.0) */
   zoom?: number
+  /** Transposición nativa en semitonos (-12 a +12, por defecto 0) */
+  transposeSemitones?: number
   /** Modo de dispositivo para zoom responsivo en atril */
   deviceLayout?: 'mobile' | 'tablet' | 'desktop'
   /** Si se debe mostrar el cursor musical de playback */
@@ -121,7 +151,9 @@ export function OsmdScoreViewer({
   parts,
   activeMeasure,
   selectedInstrument,
+  scoreDisplayMode = 'part',
   zoom: externalZoom,
+  transposeSemitones = 0,
   deviceLayout = 'tablet',
   showCursor = true,
   darkMode = true,
@@ -252,47 +284,58 @@ export function OsmdScoreViewer({
   )
 
   // Aplicar filtro de instrumento garantizando visibilidad de TODAS las claves (ej. Piano Sol + Fa)
-  const applyFilter = useCallback((osmd: OpenSheetMusicDisplay, instrumentName?: string | null) => {
-    const instruments = osmd.Sheet?.Instruments
-    if (!instruments || instruments.length === 0) return
+  // y respetando el modo 'full_score' (Música de Cámara / obras contemporáneas / Director)
+  const applyFilter = useCallback(
+    (
+      osmd: OpenSheetMusicDisplay,
+      instrumentName?: string | null,
+      displayMode: 'part' | 'full_score' = 'part'
+    ) => {
+      const instruments = osmd.Sheet?.Instruments
+      if (!instruments || instruments.length === 0) return
 
-    const showAllStaves = (inst: any) => {
-      inst.Visible = true
-      if (Array.isArray(inst.Staves)) {
-        inst.Staves.forEach((stave: any) => {
-          stave.Visible = true
-        })
+      const showAllStaves = (inst: any) => {
+        inst.Visible = true
+        if (Array.isArray(inst.Staves)) {
+          inst.Staves.forEach((stave: any) => {
+            stave.Visible = true
+          })
+        }
       }
-    }
 
-    const isAll =
-      !instrumentName ||
-      instrumentName === 'Todos' ||
-      instrumentName === 'All' ||
-      instrumentName.toLowerCase() === 'todos' ||
-      instrumentName.toLowerCase() === 'all'
+      const normalizedSel = (instrumentName || '').trim().toLowerCase()
+      const isAll =
+        displayMode === 'full_score' ||
+        !normalizedSel ||
+        normalizedSel === '__all__' ||
+        normalizedSel === 'todos' ||
+        normalizedSel === 'all' ||
+        normalizedSel.startsWith('partitura completa') ||
+        normalizedSel.startsWith('full score')
 
-    if (isAll) {
-      instruments.forEach(showAllStaves)
-      return
-    }
-
-    let matchFound = false
-    instruments.forEach((inst) => {
-      const match = instrumentsMatch(inst.Name || '', instrumentName)
-      if (match) {
-        showAllStaves(inst)
-        matchFound = true
-      } else {
-        inst.Visible = false
+      if (!instrumentName || isAll) {
+        instruments.forEach(showAllStaves)
+        return
       }
-    })
 
-    // Si ningún instrumento coincidió, mantener todos visibles (con todas sus claves) para no dejar en blanco el atril
-    if (!matchFound) {
-      instruments.forEach(showAllStaves)
-    }
-  }, [])
+      let matchFound = false
+      instruments.forEach((inst) => {
+        const match = instrumentsMatch(inst.Name || '', instrumentName)
+        if (match) {
+          showAllStaves(inst)
+          matchFound = true
+        } else {
+          inst.Visible = false
+        }
+      })
+
+      // Si ningún instrumento coincidió, mantener todos visibles (con todas sus claves) para no dejar en blanco el atril
+      if (!matchFound) {
+        instruments.forEach(showAllStaves)
+      }
+    },
+    []
+  )
 
   // 1. Inicialización y carga de OSMD con cursor nativo de compás completo (CurrentArea)
   useEffect(() => {
@@ -363,6 +406,9 @@ export function OsmdScoreViewer({
       rules.AutoBeamNotes = true
       ;(rules as any).AutoGenerateMultipleRestMeasuresFromRestMeasures = false
 
+      // Habilitar transposición nativa de OSMD
+      osmd.TransposeCalculator = new TransposeCalculator()
+
       osmdRef.current = osmd
     } catch (err: any) {
       console.error('[OsmdScoreViewer] Error inicializando OSMD:', err)
@@ -386,19 +432,163 @@ export function OsmdScoreViewer({
 
         const parsedTitle = sheet?.Title?.text || sheet?.TitleString || undefined
         const parsedComposer = sheet?.Composer?.text || sheet?.ComposerString || undefined
-        const parsedMeasures = sheet?.SourceMeasures?.length || 1
+        const sourceMeasures = sheet?.SourceMeasures ?? []
+        const parsedMeasures = sourceMeasures.length || 1
+
+        // Formatear nombre legible de nota desde Pitch de OSMD (ej. "G4", "F#5", "Bb3")
+        const NOTE_ENUM_TO_NAME: Record<number, string> = {
+          0: 'C',
+          2: 'D',
+          4: 'E',
+          5: 'F',
+          7: 'G',
+          9: 'A',
+          11: 'B',
+        }
+        const formatOsmdPitch = (pitch: any): string | null => {
+          if (!pitch) return null
+          const base = NOTE_ENUM_TO_NAME[pitch.FundamentalNote]
+          if (!base) return null
+          const accNum = Number(pitch.Accidental ?? 0)
+          const accStr =
+            accNum === 1 ? '♯' : accNum === -1 ? '♭' : accNum === 2 ? '𝄪' : accNum === -2 ? '𝄫' : ''
+          const octave = typeof pitch.Octave === 'number' ? pitch.Octave + 3 : ''
+          return `${base}${accStr}${octave}`
+        }
+
+        // Extraer mapa de compás y tempo por cada compás de la obra
+        const measureTimings: OsmdMeasureTiming[] = sourceMeasures.map((sm: any, idx: number) => {
+          const ts = sm?.ActiveTimeSignature
+          const beats = typeof ts?.Numerator === 'number' && ts.Numerator > 0 ? ts.Numerator : 4
+          const beatType = typeof ts?.Denominator === 'number' && ts.Denominator > 0 ? ts.Denominator : 4
+          const rawTempo = Number(sm?.TempoInBPM)
+          return {
+            measureNumber: idx + 1,
+            beats,
+            beatType,
+            tempoBpm: Number.isFinite(rawTempo) && rawTempo >= 20 && rawTempo <= 360 ? Math.round(rawTempo) : undefined,
+          }
+        })
+
+        // Calcular mapa de compases de silencio y notas audibles por instrumento para Guías ("Cues") de reintegración
+        const restMapByInstrument: Record<string, boolean[]> = {}
+        const notesByInstPerMeasure: Record<string, string[][]> = {}
+
+        if (sheet?.Instruments && sourceMeasures.length > 0) {
+          for (const inst of sheet.Instruments) {
+            const instName = (inst.Name || 'Instrumento').trim()
+            const staffIds = new Set<number>(
+              (inst.Staves ?? [])
+                .map((st: any) => st?.idInMusicSheet)
+                .filter((id: unknown): id is number => typeof id === 'number' && id >= 0)
+            )
+            if (staffIds.size === 0) continue
+
+            const flags: boolean[] = []
+            const perMeasureNotes: string[][] = []
+
+            for (const sm of sourceMeasures as any[]) {
+              const containers = sm?.VerticalSourceStaffEntryContainers ?? []
+              const measureNotes: string[] = []
+              let hasPlayableNote = false
+
+              for (const container of containers) {
+                const staffEntries = container?.StaffEntries ?? []
+                for (const staffId of staffIds) {
+                  const se = staffEntries[staffId]
+                  if (!se?.VoiceEntries) continue
+                  for (const ve of se.VoiceEntries) {
+                    for (const note of ve?.Notes ?? []) {
+                      const isRest = typeof note?.isRest === 'function' ? note.isRest() : Boolean(note?.isRestFlag)
+                      if (!isRest) {
+                        hasPlayableNote = true
+                        if (measureNotes.length < 6) {
+                          const pName = formatOsmdPitch(note?.Pitch)
+                          if (pName) measureNotes.push(pName)
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+
+              flags.push(!hasPlayableNote)
+              perMeasureNotes.push(measureNotes)
+            }
+
+            restMapByInstrument[instName] = flags
+            notesByInstPerMeasure[instName] = perMeasureNotes
+          }
+        }
+
+        // Generar Guías ("Cues") automáticas para cada reintegración tras compases de silencio en obras multi-instrumento
+        const cuesByInstrument: Record<string, OsmdInstrumentCue[]> = {}
+        const instrumentNames = Object.keys(restMapByInstrument)
+        if (instrumentNames.length > 1) {
+          for (const instName of instrumentNames) {
+            const flags = restMapByInstrument[instName]
+            const instCues: OsmdInstrumentCue[] = []
+            let i = 0
+            while (i < flags.length) {
+              if (!flags[i]) {
+                i++
+                continue
+              }
+              const restStart = i
+              while (i < flags.length && flags[i]) i++
+              const entranceIdx = i
+              const restLength = entranceIdx - restStart
+              if (entranceIdx < flags.length && restLength >= 1) {
+                const prevIdx = entranceIdx - 1
+                // Elegir el otro instrumento más activo justo antes de la entrada
+                let bestCueInst: string | null = null
+                let bestCueNotes: string[] = []
+                for (const other of instrumentNames) {
+                  if (other === instName) continue
+                  const otherFlags = restMapByInstrument[other]
+                  if (!otherFlags || otherFlags[prevIdx]) continue
+                  const candidateNotes = notesByInstPerMeasure[other]?.[prevIdx] ?? []
+                  if (!bestCueInst || candidateNotes.length > bestCueNotes.length) {
+                    bestCueInst = other
+                    bestCueNotes = candidateNotes
+                  }
+                }
+                if (bestCueInst) {
+                  instCues.push({
+                    entranceMeasure: entranceIdx + 1,
+                    restLength,
+                    cueStartMeasure: Math.max(restStart + 1, entranceIdx - 1),
+                    cueInstrument: bestCueInst,
+                    cueNotes: bestCueNotes.slice(0, 5),
+                  })
+                }
+              }
+            }
+            if (instCues.length > 0) {
+              cuesByInstrument[instName] = instCues
+            }
+          }
+        }
 
         const info: OsmdLoadedScoreInfo = {
           title: parsedTitle,
           composer: parsedComposer,
           instruments,
           totalMeasures: parsedMeasures,
+          restMapByInstrument,
+          measureTimings,
+          cuesByInstrument,
         }
         setLoadedInfo(info)
         onScoreLoaded?.(info)
 
+        if (sheet && transposeSemitones !== 0) {
+          sheet.Transpose = transposeSemitones
+          osmd.updateGraphic()
+        }
+
         osmd.zoom = currentZoom
-        applyFilter(osmd, selectedInstrument)
+        applyFilter(osmd, selectedInstrument, scoreDisplayMode)
         osmd.render()
 
         positionCursorToMeasure(osmd, activeMeasureRef.current, false)
@@ -428,19 +618,19 @@ export function OsmdScoreViewer({
     }
   }, [effectiveXmlSource, darkMode, reloadNonce])
 
-  // 2. Reaccionar a cambios en selectedInstrument (preservando el compás activo y todas las claves del instrumento)
+  // 2. Reaccionar a cambios en selectedInstrument o scoreDisplayMode (Particella vs Partitura General)
   useEffect(() => {
     const osmd = osmdRef.current
     if (!isScoreReady || !osmd || !osmd.IsReadyToRender()) return
 
-    applyFilter(osmd, selectedInstrument)
+    applyFilter(osmd, selectedInstrument, scoreDisplayMode)
     try {
       osmd.render()
       positionCursorToMeasure(osmd, activeMeasureRef.current, false)
     } catch (err) {
       console.warn('[OsmdScoreViewer] Error actualizando filtro de instrumento:', err)
     }
-  }, [selectedInstrument, applyFilter, isScoreReady, positionCursorToMeasure])
+  }, [selectedInstrument, scoreDisplayMode, applyFilter, isScoreReady, positionCursorToMeasure])
 
   // 3. Reaccionar a cambios en Zoom (re-anclando cursor nativo tras re-render)
   useEffect(() => {
@@ -455,6 +645,22 @@ export function OsmdScoreViewer({
       console.warn('[OsmdScoreViewer] Error aplicando zoom:', err)
     }
   }, [currentZoom, isScoreReady, positionCursorToMeasure])
+
+  // 3b. Reaccionar a cambios de Transposición en vivo (nativo en OSMD)
+  useEffect(() => {
+    const osmd = osmdRef.current
+    if (!isScoreReady || !osmd || !osmd.IsReadyToRender() || !osmd.Sheet) return
+    if (osmd.Sheet.Transpose === transposeSemitones) return
+
+    try {
+      osmd.Sheet.Transpose = transposeSemitones
+      osmd.updateGraphic()
+      osmd.render()
+      positionCursorToMeasure(osmd, activeMeasureRef.current, false)
+    } catch (err) {
+      console.warn('[OsmdScoreViewer] Error aplicando transposición:', err)
+    }
+  }, [transposeSemitones, isScoreReady, positionCursorToMeasure])
 
   // 4. Sincronización milimétrica con activeMeasure usando exclusivamente el cursor nativo de OSMD
   useEffect(() => {

@@ -10,6 +10,8 @@ import {
   type ScoreSystemData,
   type MeasureIndicatorStyle,
   type OsmdLoadedScoreInfo,
+  type OsmdInstrumentCue,
+  type OsmdMeasureTiming,
 } from '@music-flow/ui'
 import { usePlaybackStore, useSessionStore, type RehearsalMark } from '@music-flow/stores'
 import { createBrowserClient } from '@music-flow/supabase'
@@ -225,6 +227,13 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
   const [musicXmlUrl, setMusicXmlUrl] = useState<string | null>(null)
   const [musicXmlText, setMusicXmlText] = useState<string | null>(null)
   const [osmdInstruments, setOsmdInstruments] = useState<string[]>([])
+  const [restMapByInstrument, setRestMapByInstrument] = useState<Record<string, boolean[]>>({})
+  const [cuesByInstrument, setCuesByInstrument] = useState<Record<string, OsmdInstrumentCue[]>>({})
+  const [showCues, setShowCues] = useState(true)
+  const [scoreDisplayMode, setScoreDisplayMode] = useState<'part' | 'full_score'>('part')
+  const [transposeSemitones, setTransposeSemitones] = useState(0)
+  const [countInEnabled, setCountInEnabled] = useState(false)
+  const [countInState, setCountInState] = useState<{ beat: number; totalBeats: number } | null>(null)
   const [channelStatus, setChannelStatus] = useState<string | null>(null)
   const [totalMeasures, setTotalMeasures] = useState<number | null>(null)
   const [connectedUsers, setConnectedUsers] = useState<PresenceInfo[]>([])
@@ -271,6 +280,8 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
   const statusRef = useRef(status)
   const manualStepModeRef = useRef(manualStepMode)
   const wasDisconnectedRef = useRef(false)
+  const measureTimingsRef = useRef<OsmdMeasureTiming[]>([])
+  const countInTimersRef = useRef<Array<ReturnType<typeof setTimeout>>>([])
 
   const { isOnline, syncState, markSynced } = useStandConnection({ channelStatus })
 
@@ -315,8 +326,10 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
     isDirectorRef.current = isDirector
   }, [isDirector])
 
+  const FULL_SCORE_VALUE = '__ALL__'
+
   // Catálogo dinámico de atriles presentes en la obra actual (prioriza instrumentos reales de OSMD/MusicXML si existen)
-  const availableInstruments = useMemo(() => {
+  const baseInstruments = useMemo(() => {
     if (osmdInstruments.length > 0) {
       return osmdInstruments
     }
@@ -324,10 +337,37 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
     return unique.length > 0 ? unique : ['Violín I', 'Violín II', 'Viola', 'Violonchelo']
   }, [osmdInstruments, scoreSystems])
 
+  // Si la obra tiene múltiples instrumentos, incluir la opción "Partitura completa (Todos)" al inicio (ideal para el Director)
+  const availableInstruments = useMemo(() => {
+    if (baseInstruments.length > 1) {
+      return [FULL_SCORE_VALUE, ...baseInstruments]
+    }
+    return baseInstruments
+  }, [baseInstruments])
+
+  const getInstrumentOptionLabel = useCallback(
+    (inst: string) => (inst === FULL_SCORE_VALUE ? t('fullScoreOption') : inst),
+    [t]
+  )
+
+  const isChamberAccompanimentInstrument = (instName: string): boolean =>
+    /\b(piano|pno|klavier|teclado|keyboard|arpa|harp|[oó]rgano|organ|clavec[ií]n|harpsichord|acorde[oó]n|accordion)\b/i.test(
+      instName
+    )
+
   const handleOsmdScoreLoaded = useCallback((info: OsmdLoadedScoreInfo) => {
     if (info.totalMeasures > 0) {
       setTotalMeasures(info.totalMeasures)
       totalMeasuresRef.current = info.totalMeasures
+    }
+    if (info.restMapByInstrument) {
+      setRestMapByInstrument(info.restMapByInstrument)
+    }
+    if (info.cuesByInstrument) {
+      setCuesByInstrument(info.cuesByInstrument)
+    }
+    if (info.measureTimings && info.measureTimings.length > 0) {
+      measureTimingsRef.current = info.measureTimings
     }
     if (info.instruments && info.instruments.length > 0) {
       const names = Array.from(
@@ -335,13 +375,67 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
       )
       if (names.length > 0) {
         setOsmdInstruments(names)
-        if (!names.some((n) => instrumentsMatch(n, selectedInstRef.current))) {
-          setSelectedInst(names[0])
-          selectedInstRef.current = names[0]
+        const isChamberEnsemble = names.length >= 2 && names.length <= 4
+        // Si es el Director y hay múltiples instrumentos, abrir por defecto en Partitura Completa
+        if (isDirectorRef.current && names.length > 1) {
+          setScoreDisplayMode('full_score')
+          if (
+            selectedInstRef.current !== FULL_SCORE_VALUE &&
+            !names.some((n) => instrumentsMatch(n, selectedInstRef.current))
+          ) {
+            setSelectedInst(FULL_SCORE_VALUE)
+            selectedInstRef.current = FULL_SCORE_VALUE
+          }
+        } else if (
+          selectedInstRef.current !== FULL_SCORE_VALUE &&
+          !names.some((n) => instrumentsMatch(n, selectedInstRef.current))
+        ) {
+          const defaultInst = names[0]
+          setSelectedInst(defaultInst)
+          selectedInstRef.current = defaultInst
+          // Excepción de Música de Cámara: si es Piano/Arpa/Órgano en dúo/trío/cuarteto, activar Partitura General por defecto
+          if (isChamberEnsemble && isChamberAccompanimentInstrument(defaultInst)) {
+            setScoreDisplayMode('full_score')
+          }
+        } else if (isChamberEnsemble && isChamberAccompanimentInstrument(selectedInstRef.current)) {
+          setScoreDisplayMode('full_score')
         }
       }
     }
   }, [])
+
+  // Calcular aviso de "Próxima entrada" + Guía musical ("Cue") del instrumento líder cuando un músico está en silencio
+  const entranceCue = useMemo(() => {
+    if (!showCues || !selectedInstrument || selectedInstrument === FULL_SCORE_VALUE) return null
+    const matchedKey = Object.keys(restMapByInstrument).find((k) =>
+      instrumentsMatch(k, selectedInstrument)
+    )
+    if (!matchedKey) return null
+    const flags = restMapByInstrument[matchedKey]
+    if (!flags || flags.length === 0) return null
+
+    const idx = Math.max(0, Math.min(flags.length - 1, currentMeasure - 1))
+    if (!flags[idx]) return null // El músico está tocando en este compás
+
+    let nextPlayIdx = -1
+    for (let j = idx + 1; j < flags.length; j++) {
+      if (!flags[j]) {
+        nextPlayIdx = j
+        break
+      }
+    }
+    if (nextPlayIdx === -1) {
+      return { type: 'tacet' as const, measuresUntil: 0, cue: null as OsmdInstrumentCue | null }
+    }
+    const entranceMeasure = nextPlayIdx + 1
+    const instCues = cuesByInstrument[matchedKey] ?? []
+    const matchedCue = instCues.find((c) => c.entranceMeasure === entranceMeasure) ?? null
+    return {
+      type: 'countdown' as const,
+      measuresUntil: nextPlayIdx - idx,
+      cue: matchedCue,
+    }
+  }, [showCues, selectedInstrument, restMapByInstrument, cuesByInstrument, currentMeasure])
 
   // Localizar el sistema que abarca el compás, respetando prioritariamente el instrumento elegido
   const findSystemIndex = (measure: number, instrument: string, systemsOverride?: ScoreSystemData[]) => {
@@ -372,6 +466,17 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
   const handleInstrumentChange = (newInst: string) => {
     setSelectedInst(newInst)
     selectedInstRef.current = newInst
+    if (newInst === FULL_SCORE_VALUE) {
+      setScoreDisplayMode('full_score')
+    } else if (
+      baseInstruments.length >= 2 &&
+      baseInstruments.length <= 4 &&
+      isChamberAccompanimentInstrument(newInst)
+    ) {
+      // Música de cámara (dúo/trío/cuarteto): el pianista/arpista usa partitura completa para seguir al solista
+      setScoreDisplayMode('full_score')
+      setNotification(t('chamberFullScoreNotice', { instrument: newInst }))
+    }
     const idx = findSystemIndex(measureRef.current, newInst)
     if (idx !== -1) {
       systemIndexRef.current = idx
@@ -381,6 +486,20 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
         setActivePageNumber(sys.pageNumber)
       }
     }
+  }
+
+  // Broadcast del Director para poner a todos los atriles en Partitura General (obras contemporáneas / cámara) o en su Particella
+  const handleBroadcastEnsembleDisplayMode = async (nextMode: 'part' | 'full_score') => {
+    if (!isDirector || !channelRef.current) return
+    setScoreDisplayMode(nextMode)
+    await channelRef.current.send({
+      type: 'broadcast',
+      event: 'ensemble_display_mode',
+      payload: { mode: nextMode },
+    })
+    setNotification(
+      nextMode === 'full_score' ? t('ensembleFullScoreSent') : t('ensemblePartModeSent')
+    )
   }
 
   // Conversión OMR con IA de Visión (PDF/imagen → MusicXML 3.1) para abrir en OpenSheetMusicDisplay
@@ -436,15 +555,38 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
     }
   }
 
-  // Compás resultante de la ancla temporal (sin acumular drift y derivado por requestAnimationFrame)
+  // Compás resultante de la ancla temporal (soporta cambios dinámicos de compás por compás desde MusicXML sin drift)
   const measureFromAnchor = (): number | null => {
     const anchor = anchorRef.current
     if (!anchor || anchor.tempo <= 0) return null
     const elapsedSec = Math.max(0, (Date.now() - anchor.atMs) / 1000)
+    const timings = measureTimingsRef.current
+    const maxMeasure = totalMeasuresRef.current ?? (timings.length > 0 ? timings.length : null)
+
+    // Si tenemos mapa de compás por compás desde OSMD/MusicXML, integrar duración exacta de cada compás
+    if (timings.length > 0) {
+      let accSec = 0
+      let m = Math.max(1, anchor.measure)
+      const limit = maxMeasure ?? timings.length
+      while (m < limit) {
+        const entry = timings[m - 1]
+        const quarterBeats = entry
+          ? entry.beats * (4 / Math.max(1, entry.beatType))
+          : timeSignatureBeats
+        const measureDurSec = (quarterBeats * 60) / anchor.tempo
+        if (elapsedSec < accSec + measureDurSec) {
+          break
+        }
+        accSec += measureDurSec
+        m++
+      }
+      return maxMeasure ? Math.min(m, maxMeasure) : m
+    }
+
     const secondsPerMeasure = (timeSignatureBeats * 60) / anchor.tempo
     const calculated = anchor.measure + Math.floor(elapsedSec / secondsPerMeasure)
-    if (totalMeasuresRef.current && calculated > totalMeasuresRef.current) {
-      return totalMeasuresRef.current
+    if (maxMeasure && calculated > maxMeasure) {
+      return maxMeasure
     }
     return calculated
   }
@@ -1086,7 +1228,16 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
     channel
       .on('broadcast', { event: 'playback_sync' }, ({ payload }) => {
         markSynced()
+        setCountInState(null)
         applyPlayback(payload as PlaybackPayload)
+      })
+      .on('broadcast', { event: 'count_in_sync' }, ({ payload }: any) => {
+        markSynced()
+        if (payload && typeof payload.beat === 'number' && typeof payload.totalBeats === 'number') {
+          setCountInState({ beat: payload.beat, totalBeats: payload.totalBeats })
+        } else {
+          setCountInState(null)
+        }
       })
       .on('broadcast', { event: 'rehearsal_marks_sync' }, ({ payload }) => {
         markSynced()
@@ -1102,6 +1253,17 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
         if (payload?.targetUserId && payload.targetUserId === userId) {
           handleInstrumentChange(payload.newInstrument)
           setNotification(t('standAssignedByDirector', { instrument: payload.newInstrument }))
+        }
+      })
+      .on('broadcast', { event: 'ensemble_display_mode' }, ({ payload }: any) => {
+        markSynced()
+        if (payload?.mode === 'full_score' || payload?.mode === 'part') {
+          setScoreDisplayMode(payload.mode)
+          setNotification(
+            payload.mode === 'full_score'
+              ? t('ensembleFullScoreApplied')
+              : t('ensemblePartModeApplied')
+          )
         }
       })
       .on('presence', { event: 'sync' }, () => {
@@ -1283,8 +1445,19 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
     }
   }, [isPlayingFocusMode])
 
-  const handlePlay = () => {
-    if (!isDirector) return
+  const clearCountInTimers = useCallback(() => {
+    for (const timer of countInTimersRef.current) {
+      clearTimeout(timer)
+    }
+    countInTimersRef.current = []
+    setCountInState(null)
+  }, [])
+
+  useEffect(() => {
+    return () => clearCountInTimers()
+  }, [clearCountInTimers])
+
+  const startPlaybackNow = (targetMeasure: number) => {
     // Maximizar ventana/viewport con Fullscreen API (si el navegador lo permite)
     try {
       const targetEl = sessionRootRef.current || document.documentElement
@@ -1296,21 +1469,67 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
     } catch {
       /* ignore */
     }
-    const targetMeasure =
-      status === 'stopped' || status === 'ended'
-        ? 1
-        : (measureFromAnchor() ?? currentMeasure)
     void broadcastPlayback({
       status: 'playing',
-      tempoBpm,
+      tempoBpm: tempoBpmRef.current,
       currentMeasure: targetMeasure,
       playbackStartedAt: new Date().toISOString(),
       fermataHold: false,
     })
   }
 
+  const handlePlay = () => {
+    if (!isDirector) return
+    clearCountInTimers()
+    const targetMeasure =
+      status === 'stopped' || status === 'ended'
+        ? 1
+        : (measureFromAnchor() ?? currentMeasure)
+
+    if (!countInEnabled) {
+      startPlaybackNow(targetMeasure)
+      return
+    }
+
+    // Conteo inicial visual sincronizado (1 compás de preparación antes de arrancar en tiempo 1)
+    const activeTiming = measureTimingsRef.current[targetMeasure - 1]
+    const totalBeats = Math.max(2, Math.min(12, activeTiming?.beats ?? timeSignatureBeats ?? 4))
+    const beatMs = Math.round((60 / Math.max(30, tempoBpmRef.current)) * 1000)
+
+    const emitBeat = (beat: number) => {
+      setCountInState({ beat, totalBeats })
+      void channelRef.current?.send({
+        type: 'broadcast',
+        event: 'count_in_sync',
+        payload: { beat, totalBeats },
+      })
+    }
+
+    emitBeat(1)
+    for (let b = 2; b <= totalBeats; b++) {
+      const tId = setTimeout(() => emitBeat(b), (b - 1) * beatMs)
+      countInTimersRef.current.push(tId)
+    }
+    const startTimer = setTimeout(() => {
+      clearCountInTimers()
+      void channelRef.current?.send({
+        type: 'broadcast',
+        event: 'count_in_sync',
+        payload: null,
+      })
+      startPlaybackNow(targetMeasure)
+    }, totalBeats * beatMs)
+    countInTimersRef.current.push(startTimer)
+  }
+
   const handlePause = () => {
     if (!isDirector) return
+    clearCountInTimers()
+    void channelRef.current?.send({
+      type: 'broadcast',
+      event: 'count_in_sync',
+      payload: null,
+    })
     if (typeof document !== 'undefined' && document.fullscreenElement) {
       document.exitFullscreen().catch(() => {
         /* ignore */
@@ -1660,6 +1879,101 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
             </button>
           </div>
 
+          {/* Controles nativos de OSMD: Transposición por atril (±12 st) y Guías/Cues */}
+          {Boolean(musicXmlUrl || musicXmlText) && (scoreViewMode === 'digital' || scorePages.length === 0) && (
+            <div className="hidden lg:flex items-center gap-1.5">
+              <div
+                className="flex items-center gap-1 bg-slate-950 px-1.5 py-1 rounded-xl border border-slate-800 text-xs"
+                title={t('transposeTooltip')}
+              >
+                <span className="text-[10px] text-slate-400 px-1">{t('transposeLabel')}</span>
+                <button
+                  type="button"
+                  onClick={() => setTransposeSemitones((s) => Math.max(-12, s - 1))}
+                  aria-label={t('transposeDownAria')}
+                  className="w-6 h-6 rounded-md text-slate-400 hover:text-amber-400 hover:bg-slate-800 font-bold transition-colors cursor-pointer"
+                >
+                  -
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTransposeSemitones(0)}
+                  title={t('transposeResetTitle')}
+                  className={`min-w-9 px-1 text-center font-mono text-[11px] font-bold rounded cursor-pointer ${
+                    transposeSemitones !== 0 ? 'text-amber-400' : 'text-slate-300'
+                  }`}
+                >
+                  {transposeSemitones > 0 ? `+${transposeSemitones}` : transposeSemitones}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTransposeSemitones((s) => Math.min(12, s + 1))}
+                  aria-label={t('transposeUpAria')}
+                  className="w-6 h-6 rounded-md text-slate-400 hover:text-amber-400 hover:bg-slate-800 font-bold transition-colors cursor-pointer"
+                >
+                  +
+                </button>
+              </div>
+
+              {baseInstruments.length > 1 && (
+                <>
+                  {/* Selector Particella vs Partitura General (Música de Cámara / Obras Contemporáneas) */}
+                  <div
+                    role="group"
+                    aria-label={t('displayModeGroupAria')}
+                    title={t('displayModeTooltip')}
+                    className="flex items-center gap-0.5 bg-slate-950 p-0.5 rounded-xl border border-slate-800 text-[11px]"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setScoreDisplayMode('part')
+                        if (selectedInstrument === FULL_SCORE_VALUE && baseInstruments[0]) {
+                          setSelectedInst(baseInstruments[0])
+                          selectedInstRef.current = baseInstruments[0]
+                        }
+                      }}
+                      aria-pressed={scoreDisplayMode === 'part' && selectedInstrument !== FULL_SCORE_VALUE}
+                      className={`h-7 px-2 rounded-lg font-semibold transition-colors cursor-pointer ${
+                        scoreDisplayMode === 'part' && selectedInstrument !== FULL_SCORE_VALUE
+                          ? 'bg-amber-500 text-slate-950 font-bold'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {t('displayModePart')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setScoreDisplayMode('full_score')}
+                      aria-pressed={scoreDisplayMode === 'full_score' || selectedInstrument === FULL_SCORE_VALUE}
+                      className={`h-7 px-2 rounded-lg font-semibold transition-colors cursor-pointer ${
+                        scoreDisplayMode === 'full_score' || selectedInstrument === FULL_SCORE_VALUE
+                          ? 'bg-amber-500 text-slate-950 font-bold'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {t('displayModeFullScore')}
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowCues((v) => !v)}
+                    aria-pressed={showCues}
+                    title={t('cuesToggleTooltip')}
+                    className={`h-8 px-2.5 rounded-xl border text-[11px] font-semibold transition-colors cursor-pointer ${
+                      showCues
+                        ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                        : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {t('cuesToggleLabel')}
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+
           {/* Discrete Measure Indicator Selector (solo en modo Facsímil; OSMD usa su cursor nativo) */}
           {!(Boolean(musicXmlUrl || musicXmlText) && (scoreViewMode === 'digital' || scorePages.length === 0)) && (
             <div className="hidden lg:flex items-center gap-1 bg-slate-950 px-2 py-1 rounded-xl border border-slate-800 text-xs">
@@ -1792,7 +2106,7 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
             >
               {availableInstruments.map((inst) => (
                 <option key={inst} value={inst} className="bg-slate-900 text-slate-200">
-                  {inst}
+                  {getInstrumentOptionLabel(inst)}
                 </option>
               ))}
             </select>
@@ -1845,6 +2159,86 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
               </span>
             </div>
           )}
+          {/* Overlay de Conteo Inicial Visual (Count-in 1 · 2 · 3 · 4 sincronizado en todos los atriles) */}
+          {countInState && (
+            <div
+              role="status"
+              aria-live="assertive"
+              className="pointer-events-none absolute inset-0 z-30 flex flex-col items-center justify-center bg-slate-950/60 backdrop-blur-[2px]"
+            >
+              <div className="rounded-3xl border-2 border-amber-400/70 bg-slate-950/90 px-10 py-6 shadow-2xl shadow-amber-500/25 text-center space-y-2">
+                <span className="block text-xs font-bold uppercase tracking-widest text-amber-300">
+                  {t('countInBanner')}
+                </span>
+                <span className="block font-mono text-7xl sm:text-8xl font-black text-amber-400 leading-none">
+                  {countInState.beat}
+                </span>
+                <div className="flex items-center justify-center gap-2 pt-2">
+                  {Array.from({ length: countInState.totalBeats }, (_, i) => (
+                    <span
+                      key={i}
+                      className={`w-3 h-3 rounded-full transition-all ${
+                        i + 1 === countInState.beat
+                          ? 'bg-amber-400 scale-125 shadow-md shadow-amber-400/50'
+                          : i + 1 < countInState.beat
+                            ? 'bg-amber-500/40'
+                            : 'bg-slate-700'
+                      }`}
+                    />
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Indicador pasivo de próxima entrada + Guía musical ("Cue") durante compases de silencio en particella */}
+          {!isHoldingFermata && !countInState && entranceCue && (
+            <div
+              role="status"
+              aria-live="polite"
+              className={`pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-20 flex flex-col items-center gap-1 rounded-2xl border px-4 py-1.5 shadow-xl backdrop-blur-md text-xs transition-colors max-w-[92%] ${
+                entranceCue.type === 'countdown' && entranceCue.measuresUntil <= 2
+                  ? 'border-amber-400/85 bg-amber-500/20 text-amber-100 shadow-amber-500/25'
+                  : 'border-slate-700/80 bg-slate-950/88 text-slate-300'
+              }`}
+            >
+              <div className="flex items-center gap-2 font-bold">
+                <Music
+                  className={`w-3.5 h-3.5 shrink-0 ${
+                    entranceCue.type === 'countdown' && entranceCue.measuresUntil <= 2
+                      ? 'text-amber-400 animate-pulse'
+                      : 'text-slate-400'
+                  }`}
+                  aria-hidden="true"
+                />
+                <span className="whitespace-nowrap">
+                  {entranceCue.type === 'tacet'
+                    ? t('entranceTacet')
+                    : entranceCue.measuresUntil === 1
+                      ? t('entranceNextMeasure')
+                      : t('entranceInMeasures', { count: entranceCue.measuresUntil })}
+                </span>
+              </div>
+
+              {entranceCue.type === 'countdown' && entranceCue.cue && (
+                <div className="flex flex-wrap items-center justify-center gap-1.5 text-[11px] font-medium">
+                  <span className="px-1.5 py-0.5 rounded bg-slate-900/90 border border-amber-500/35 text-amber-300 font-semibold">
+                    {t('cueLeadLabel', { instrument: entranceCue.cue.cueInstrument })}
+                  </span>
+                  {entranceCue.measuresUntil <= 2 && entranceCue.cue.cueNotes.length > 0 ? (
+                    <span className="font-mono text-amber-200 tracking-wide">
+                      {entranceCue.cue.cueNotes.join(' · ')}
+                    </span>
+                  ) : (
+                    <span className="text-slate-400">
+                      {t('cueStartsAtMeasure', { measure: entranceCue.cue.cueStartMeasure })}
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
           <MusicScoreSheet
             title={sessionInfo?.title || t('scoreFallbackTitle')}
             composer={sessionInfo?.composer || ''}
@@ -1855,7 +2249,12 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
             totalMeasures={totalMeasures}
             activeSystemIndex={activeSystemIndex}
             activeMeasure={currentMeasure}
-            selectedInstrument={selectedInstrument}
+            selectedInstrument={
+              selectedInstrument === FULL_SCORE_VALUE ? 'Todos' : selectedInstrument
+            }
+            scoreDisplayMode={
+              selectedInstrument === FULL_SCORE_VALUE ? 'full_score' : scoreDisplayMode
+            }
             pages={scorePages}
             systems={scoreSystems}
             activePageNumber={activePageNumber}
@@ -1863,6 +2262,7 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
             viewMode={scoreViewMode}
             onViewModeChange={setScoreViewMode}
             onScoreLoaded={handleOsmdScoreLoaded}
+            transposeSemitones={transposeSemitones}
             focusMode={isPlayingFocusMode}
             deviceLayout={deviceLayout}
             measureIndicatorStyle={indicatorStyle}
@@ -1886,7 +2286,12 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
                   : 'Requiere un archivo MusicXML (.musicxml / .mxl)',
             }}
             highlightLabel={
-              activeSystem ? t('highlightMeasure', { instrument: selectedInstrument, measure: currentMeasure }) : undefined
+              activeSystem
+                ? t('highlightMeasure', {
+                    instrument: getInstrumentOptionLabel(selectedInstrument),
+                    measure: currentMeasure,
+                  })
+                : undefined
             }
           />
 
@@ -2102,6 +2507,24 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
               </button>
             )}
 
+            {/* Toggle Conteo Inicial (Count-in de 1 compás antes de arrancar) */}
+            {isDirector && (
+              <button
+                type="button"
+                onClick={() => setCountInEnabled((v) => !v)}
+                aria-pressed={countInEnabled}
+                title={t('countInTooltip')}
+                className={`min-h-12 px-3 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer touch-manipulation ${
+                  countInEnabled
+                    ? 'bg-amber-500/20 text-amber-300 border-amber-400/60'
+                    : 'bg-slate-800/90 hover:bg-slate-700 text-slate-400 hover:text-slate-200 border-slate-700'
+                }`}
+              >
+                <span className="font-mono text-[11px]">1·2·3·4</span>
+                <span className="hidden lg:inline">{t('countInBtn')}</span>
+              </button>
+            )}
+
             {/* Botón Calderón / Hold táctil (>= 48px) con atajo H para el Director */}
             {isDirector && (
               <button
@@ -2282,7 +2705,7 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
                         >
                           {availableInstruments.map((inst) => (
                             <option key={inst} value={inst}>
-                              {inst}
+                              {getInstrumentOptionLabel(inst)}
                             </option>
                           ))}
                         </select>
@@ -2303,11 +2726,29 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
             </div>
 
             {/* Modal Footer */}
-            <div className="p-4 border-t border-slate-800 bg-slate-950/50 flex justify-end">
+            <div className="p-4 border-t border-slate-800 bg-slate-950/50 flex flex-wrap items-center justify-between gap-2">
+              {baseInstruments.length > 1 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleBroadcastEnsembleDisplayMode('full_score')}
+                    className="px-3 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 font-semibold text-xs transition-colors cursor-pointer"
+                  >
+                    {t('ensembleAllFullScoreBtn')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleBroadcastEnsembleDisplayMode('part')}
+                    className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-semibold text-xs transition-colors cursor-pointer"
+                  >
+                    {t('ensembleAllPartBtn')}
+                  </button>
+                </div>
+              )}
               <button
                 type="button"
                 onClick={() => setShowStandManager(false)}
-                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs transition-colors"
+                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs transition-colors ml-auto"
               >
                 {t('closeBtn')}
               </button>

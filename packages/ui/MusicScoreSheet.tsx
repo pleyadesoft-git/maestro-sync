@@ -5,7 +5,13 @@ import { ChevronLeft, ChevronRight, Loader2, AlertCircle } from 'lucide-react'
 import { cn } from './utils'
 import { HighlightOverlay } from './HighlightOverlay'
 import { MeasureIndicator, type MeasureIndicatorStyle } from './MeasureIndicator'
-import { OsmdScoreViewer, type OsmdLoadedScoreInfo } from './OsmdScoreViewer'
+import {
+  OsmdScoreViewer,
+  type OsmdLoadedScoreInfo,
+  type OsmdInstrumentCue,
+  type OsmdMeasureTiming,
+} from './OsmdScoreViewer'
+export type { OsmdLoadedScoreInfo, OsmdInstrumentCue, OsmdMeasureTiming }
 
 export interface ScorePageData {
   id: string
@@ -75,6 +81,10 @@ export interface MusicScoreSheetProps {
   musicXml?: string | null
   musicXmlUrl?: string | null
   onScoreLoaded?: (info: OsmdLoadedScoreInfo) => void
+  /** Transposición nativa en semitonos (-12 a +12) para OSMD */
+  transposeSemitones?: number
+  /** Modo de visualización: 'part' (solo particella) o 'full_score' (partitura general / música de cámara) */
+  scoreDisplayMode?: 'part' | 'full_score'
   /** Modo presentación / enfoque en reproducción: oculta cabeceras y controles internos para maximizar viewport */
   focusMode?: boolean
 }
@@ -133,6 +143,8 @@ export function MusicScoreSheet({
   musicXml,
   musicXmlUrl,
   onScoreLoaded,
+  transposeSemitones = 0,
+  scoreDisplayMode = 'part',
   focusMode = false,
 }: MusicScoreSheetProps) {
   const uiLabels = {
@@ -557,7 +569,9 @@ export function MusicScoreSheet({
             }
             activeMeasure={activeMeasure}
             selectedInstrument={selectedInstrument}
+            scoreDisplayMode={scoreDisplayMode}
             deviceLayout={deviceLayout}
+            transposeSemitones={transposeSemitones}
             darkMode={true}
             showCursor={true}
             showControls={!focusMode}
