@@ -2,7 +2,7 @@
 
 import React, { Suspense, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import Link from 'next/link'
-import { useSearchParams } from 'next/navigation'
+import { useRouter, useSearchParams } from 'next/navigation'
 import {
   Button,
   HighlightOverlay,
@@ -34,6 +34,8 @@ import {
   Loader2,
   PanelRightOpen,
   PanelRightClose,
+  Timer,
+  Home,
 } from 'lucide-react'
 
 type DemoPlaybackStatus = 'waiting' | 'playing' | 'paused' | 'stopped' | 'ended'
@@ -44,6 +46,7 @@ type DemoPlaybackPayload = {
   currentMeasure: number
   playbackStartedAt: string | null
   serverTime: string
+  demoStartedAt?: string | null
 }
 
 type DemoPresenceUser = {
@@ -66,6 +69,15 @@ const DEMO_BEATS_PER_MEASURE = 2 // 2/4
 const DEMO_DEFAULT_TEMPO = 108
 const DEMO_MIN_TEMPO = 60
 const DEMO_MAX_TEMPO = 180
+const DEMO_DURATION_MS = 60_000 // 1 minuto desde el primer Play del Director
+const DEMO_HOME_REDIRECT_SEC = 15 // Segundos antes de regresar automáticamente a Home
+
+function formatCountdown(totalSeconds: number): string {
+  const clamped = Math.max(0, Math.floor(totalSeconds))
+  const mins = Math.floor(clamped / 60)
+  const secs = clamped % 60
+  return `${mins}:${secs.toString().padStart(2, '0')}`
+}
 
 const DEMO_INSTRUMENTS: ReadonlyArray<{
   id: DemoInstrumentId
@@ -371,6 +383,7 @@ interface DemoRoomInnerProps {
 
 function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
   const isEn = locale === 'en'
+  const router = useRouter()
   const searchParams = useSearchParams()
   const isPerformer = searchParams.get('role') === 'performer'
   const role: 'director' | 'performer' = isPerformer ? 'performer' : 'director'
@@ -421,7 +434,14 @@ function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
   const demoRootRef = useRef<HTMLElement | null>(null)
   const qrDialogRef = useRef<HTMLDialogElement | null>(null)
   const qrDialogTitleId = useId()
+  const expiredDialogRef = useRef<HTMLDialogElement | null>(null)
+  const expiredDialogTitleId = useId()
   const systemRowRefs = useRef<Array<HTMLDivElement | null>>([])
+
+  // 1-minute synchronized demo timer state (starts on Director's first Play)
+  const [remainingDemoSec, setRemainingDemoSec] = useState<number | null>(null)
+  const [demoExpired, setDemoExpired] = useState(false)
+  const [redirectCountdownSec, setRedirectCountdownSec] = useState<number>(DEMO_HOME_REDIRECT_SEC)
 
   // Refs for rAF anti-drift loop and Realtime callbacks
   const clientIdRef = useRef<string>('')
@@ -432,6 +452,10 @@ function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
   const statusRef = useRef<DemoPlaybackStatus>('waiting')
   const tempoRef = useRef<number>(DEMO_DEFAULT_TEMPO)
   const selectedInstRef = useRef<string>(selectedInstrument)
+  const demoStartedAtRef = useRef<string | null>(null)
+  const demoDeadlineMsRef = useRef<number | null>(null)
+  const demoExpiredRef = useRef<boolean>(false)
+  const navigatingAwayRef = useRef<boolean>(false)
 
   useEffect(() => {
     clientIdRef.current = createClientId()
@@ -529,39 +553,85 @@ function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
     return ((anchor.measure - 1 + measuresAdvanced) % DEMO_TOTAL_MEASURES) + 1
   }, [])
 
-  // Apply incoming or local playback state with clock-skew compensation via serverTime
-  const applyPlayback = useCallback((payload: DemoPlaybackPayload) => {
-    setStatus(payload.status)
-    statusRef.current = payload.status
-    setTempoBpm(payload.tempoBpm)
-    tempoRef.current = payload.tempoBpm
+  // Finalizar la sesión demo (al cumplirse 1 minuto desde el primer Play)
+  const triggerDemoExpired = useCallback(() => {
+    if (demoExpiredRef.current) return
+    demoExpiredRef.current = true
+    setDemoExpired(true)
+    setRemainingDemoSec(0)
+    setRedirectCountdownSec(DEMO_HOME_REDIRECT_SEC)
 
-    if (payload.status === 'playing' && payload.playbackStartedAt) {
-      const startedMs = Date.parse(payload.playbackStartedAt)
-      const serverMs = Date.parse(payload.serverTime)
-      const alreadyElapsedMs =
-        !Number.isNaN(startedMs) && !Number.isNaN(serverMs)
-          ? Math.max(0, serverMs - startedMs)
-          : 0
+    // Detener reproducción local y liberar ancla
+    anchorRef.current = null
+    statusRef.current = 'ended'
+    setStatus('ended')
 
-      const localAnchorMs = Date.now() - alreadyElapsedMs
-      anchorRef.current = {
-        atMs: localAnchorMs,
-        measure: payload.currentMeasure,
-        tempo: payload.tempoBpm,
-      }
-
-      const secondsPerMeasure = (DEMO_BEATS_PER_MEASURE * 60) / Math.max(1, payload.tempoBpm)
-      const advanced = Math.floor(alreadyElapsedMs / 1000 / secondsPerMeasure)
-      const liveMeasure = ((payload.currentMeasure - 1 + advanced) % DEMO_TOTAL_MEASURES) + 1
-      measureRef.current = liveMeasure
-      setCurrentMeasure(liveMeasure)
-    } else {
-      anchorRef.current = null
-      measureRef.current = payload.currentMeasure
-      setCurrentMeasure(payload.currentMeasure)
+    if (qrDialogRef.current?.open) {
+      qrDialogRef.current.close()
+    }
+    if (typeof document !== 'undefined' && document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {
+        /* ignore */
+      })
     }
   }, [])
+
+  // Apply incoming or local playback state with clock-skew compensation via serverTime
+  const applyPlayback = useCallback(
+    (payload: DemoPlaybackPayload) => {
+      if (demoExpiredRef.current) return
+
+      // Sincronizar reloj de 1 minuto desde el primer Play del Director (compensando clock skew)
+      if (payload.demoStartedAt) {
+        demoStartedAtRef.current = payload.demoStartedAt
+        const demoStartMs = Date.parse(payload.demoStartedAt)
+        const serverMs = Date.parse(payload.serverTime)
+        const elapsedDemoMs =
+          !Number.isNaN(demoStartMs) && !Number.isNaN(serverMs)
+            ? Math.max(0, serverMs - demoStartMs)
+            : 0
+        const remainingMs = Math.max(0, DEMO_DURATION_MS - elapsedDemoMs)
+        demoDeadlineMsRef.current = Date.now() + remainingMs
+        setRemainingDemoSec(Math.ceil(remainingMs / 1000))
+        if (remainingMs <= 0) {
+          triggerDemoExpired()
+          return
+        }
+      }
+
+      setStatus(payload.status)
+      statusRef.current = payload.status
+      setTempoBpm(payload.tempoBpm)
+      tempoRef.current = payload.tempoBpm
+
+      if (payload.status === 'playing' && payload.playbackStartedAt) {
+        const startedMs = Date.parse(payload.playbackStartedAt)
+        const serverMs = Date.parse(payload.serverTime)
+        const alreadyElapsedMs =
+          !Number.isNaN(startedMs) && !Number.isNaN(serverMs)
+            ? Math.max(0, serverMs - startedMs)
+            : 0
+
+        const localAnchorMs = Date.now() - alreadyElapsedMs
+        anchorRef.current = {
+          atMs: localAnchorMs,
+          measure: payload.currentMeasure,
+          tempo: payload.tempoBpm,
+        }
+
+        const secondsPerMeasure = (DEMO_BEATS_PER_MEASURE * 60) / Math.max(1, payload.tempoBpm)
+        const advanced = Math.floor(alreadyElapsedMs / 1000 / secondsPerMeasure)
+        const liveMeasure = ((payload.currentMeasure - 1 + advanced) % DEMO_TOTAL_MEASURES) + 1
+        measureRef.current = liveMeasure
+        setCurrentMeasure(liveMeasure)
+      } else {
+        anchorRef.current = null
+        measureRef.current = payload.currentMeasure
+        setCurrentMeasure(payload.currentMeasure)
+      }
+    },
+    [triggerDemoExpired]
+  )
 
   // Broadcast helper (Director -> demo:{demoId})
   const broadcastPlayback = useCallback(
@@ -591,6 +661,7 @@ function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
       currentMeasure: liveMeasure,
       playbackStartedAt: statusRef.current === 'playing' ? nowIso : null,
       serverTime: nowIso,
+      demoStartedAt: demoStartedAtRef.current,
     }
   }, [measureFromAnchor])
 
@@ -630,7 +701,7 @@ function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
       })
       .on('presence', { event: 'join' }, () => {
         if (role !== 'director') return
-        if (statusRef.current === 'playing' || measureRef.current > 1) {
+        if (statusRef.current === 'playing' || measureRef.current > 1 || Boolean(demoStartedAtRef.current)) {
           const snapshot = buildCurrentDirectorPayload()
           void channel.send({
             type: 'broadcast',
@@ -721,9 +792,58 @@ function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
     }
   }, [isPlayingFocusMode])
 
+  // Cuenta regresiva sincronizada de 1 minuto (corre continua desde el primer Play)
+  useEffect(() => {
+    if (remainingDemoSec === null || demoExpired) return
+
+    const timerId = window.setInterval(() => {
+      const deadline = demoDeadlineMsRef.current
+      if (!deadline) return
+      const msLeft = deadline - Date.now()
+      if (msLeft <= 0) {
+        window.clearInterval(timerId)
+        triggerDemoExpired()
+        return
+      }
+      const nextSec = Math.ceil(msLeft / 1000)
+      setRemainingDemoSec((prev) => (prev === nextSec ? prev : nextSec))
+    }, 250)
+
+    return () => window.clearInterval(timerId)
+  }, [remainingDemoSec !== null, demoExpired, triggerDemoExpired])
+
+  // Abrir modal nativo de agradecimiento y cuenta regresiva automática hacia Home al terminar el minuto
+  useEffect(() => {
+    if (!demoExpired) return
+    const dialog = expiredDialogRef.current
+    if (dialog && !dialog.open) {
+      try {
+        dialog.showModal()
+      } catch {
+        /* ignore */
+      }
+    }
+
+    const countdownId = window.setInterval(() => {
+      setRedirectCountdownSec((prev) => {
+        if (prev <= 1) {
+          window.clearInterval(countdownId)
+          if (!navigatingAwayRef.current) {
+            navigatingAwayRef.current = true
+            router.push(`/${locale}`)
+          }
+          return 0
+        }
+        return prev - 1
+      })
+    }, 1000)
+
+    return () => window.clearInterval(countdownId)
+  }, [demoExpired, locale, router])
+
   // Director playback actions
   const handlePlay = useCallback(() => {
-    if (role !== 'director') return
+    if (role !== 'director' || demoExpiredRef.current) return
     if (qrDialogRef.current?.open) {
       qrDialogRef.current.close()
     }
@@ -739,6 +859,11 @@ function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
       /* ignore */
     }
     const nowIso = new Date().toISOString()
+    if (!demoStartedAtRef.current) {
+      demoStartedAtRef.current = nowIso
+      demoDeadlineMsRef.current = Date.now() + DEMO_DURATION_MS
+      setRemainingDemoSec(Math.ceil(DEMO_DURATION_MS / 1000))
+    }
     const startMeasure =
       statusRef.current === 'stopped' || statusRef.current === 'ended'
         ? 1
@@ -749,11 +874,12 @@ function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
       currentMeasure: startMeasure,
       playbackStartedAt: nowIso,
       serverTime: nowIso,
+      demoStartedAt: demoStartedAtRef.current,
     })
   }, [role, measureFromAnchor, broadcastPlayback])
 
   const handlePause = useCallback(() => {
-    if (role !== 'director') return
+    if (role !== 'director' || demoExpiredRef.current) return
     if (typeof document !== 'undefined' && document.fullscreenElement) {
       document.exitFullscreen().catch(() => {
         /* ignore */
@@ -766,11 +892,12 @@ function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
       currentMeasure: measureFromAnchor() ?? measureRef.current,
       playbackStartedAt: null,
       serverTime: nowIso,
+      demoStartedAt: demoStartedAtRef.current,
     })
   }, [role, measureFromAnchor, broadcastPlayback])
 
   const handleStop = useCallback(() => {
-    if (role !== 'director') return
+    if (role !== 'director' || demoExpiredRef.current) return
     const nowIso = new Date().toISOString()
     void broadcastPlayback({
       status: 'stopped',
@@ -778,12 +905,13 @@ function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
       currentMeasure: 1,
       playbackStartedAt: null,
       serverTime: nowIso,
+      demoStartedAt: demoStartedAtRef.current,
     })
   }, [role, broadcastPlayback])
 
   const handleSeek = useCallback(
     (targetMeasure: number) => {
-      if (role !== 'director') return
+      if (role !== 'director' || demoExpiredRef.current) return
       const bounded = Math.max(1, Math.min(DEMO_TOTAL_MEASURES, targetMeasure))
       const nowIso = new Date().toISOString()
       const isPlaying = statusRef.current === 'playing'
@@ -799,6 +927,7 @@ function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
         currentMeasure: bounded,
         playbackStartedAt: isPlaying ? nowIso : null,
         serverTime: nowIso,
+        demoStartedAt: demoStartedAtRef.current,
       })
     },
     [role, broadcastPlayback]
@@ -806,7 +935,7 @@ function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
 
   const handleTempoChange = useCallback(
     (nextTempo: number) => {
-      if (role !== 'director') return
+      if (role !== 'director' || demoExpiredRef.current) return
       const clamped = Math.max(DEMO_MIN_TEMPO, Math.min(DEMO_MAX_TEMPO, nextTempo))
       const nowIso = new Date().toISOString()
       const isPlaying = statusRef.current === 'playing'
@@ -816,10 +945,27 @@ function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
         currentMeasure: measureFromAnchor() ?? measureRef.current,
         playbackStartedAt: isPlaying ? nowIso : null,
         serverTime: nowIso,
+        demoStartedAt: demoStartedAtRef.current,
       })
     },
     [role, measureFromAnchor, broadcastPlayback]
   )
+
+  const handleGoToSignup = useCallback(() => {
+    navigatingAwayRef.current = true
+    if (expiredDialogRef.current?.open) {
+      expiredDialogRef.current.close()
+    }
+    router.push(`/${locale}/login?mode=register`)
+  }, [locale, router])
+
+  const handleGoHome = useCallback(() => {
+    navigatingAwayRef.current = true
+    if (expiredDialogRef.current?.open) {
+      expiredDialogRef.current.close()
+    }
+    router.push(`/${locale}`)
+  }, [locale, router])
 
   // Keyboard shortcuts for Director (Space, ArrowLeft, ArrowRight)
   useEffect(() => {
@@ -977,6 +1123,16 @@ function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
             systemLabel: 'System',
             measuresShort: 'mm.',
             switchToDirector: 'Open Director controls',
+            demoTimeLeftAria: 'Demo time remaining',
+            expiredBadge: '1-minute live demo complete',
+            expiredTitle: 'Thank you for trying MaestroSync!',
+            expiredBodyDirector:
+              'You just experienced zero-drift live conducting across connected stands. Create your free account (7-day trial) to upload your own PDF & MusicXML scores and lead your ensemble.',
+            expiredBodyPerformer:
+              'You just experienced real-time staff highlighting synced to the conductor. Create your free account to join live rehearsals and save your favorite instrument.',
+            expiredPrimaryCta: 'Create free account (7-day trial)',
+            expiredSecondaryCta: 'Back to Home',
+            expiredRedirectNote: `Returning to home in ${redirectCountdownSec}s...`,
           }
         : {
             backHome: 'Inicio',
@@ -1036,8 +1192,18 @@ function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
             systemLabel: 'Sistema',
             measuresShort: 'cc.',
             switchToDirector: 'Abrir controles de Director',
+            demoTimeLeftAria: 'Tiempo restante del demo',
+            expiredBadge: 'Demo de 1 minuto completado',
+            expiredTitle: '¡Gracias por probar MaestroSync!',
+            expiredBodyDirector:
+              'Acabas de probar la dirección sincronizada sin drift en tiempo real. Crea tu cuenta gratis (7 días de prueba) para subir tus propias partituras PDF o MusicXML y dirigir a tu ensamble.',
+            expiredBodyPerformer:
+              'Acabas de probar el resaltado de pentagrama sincronizado en vivo con el director. Crea tu cuenta gratis para unirte a ensayos en tiempo real y guardar tu instrumento favorito.',
+            expiredPrimaryCta: 'Crear cuenta gratis (7 días)',
+            expiredSecondaryCta: 'Volver al inicio',
+            expiredRedirectNote: `Regresando al inicio en ${redirectCountdownSec}s...`,
           },
-    [isEn, totalConnectedCount, performerCount]
+    [isEn, totalConnectedCount, performerCount, redirectCountdownSec]
   )
 
   const qrPanelContent = (
@@ -1212,6 +1378,21 @@ function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
               {copy.connectedStands}
             </span>
           </div>
+
+          {/* 1-Minute Synchronized Demo Countdown Pill */}
+          {remainingDemoSec !== null && !demoExpired && (
+            <div
+              aria-label={copy.demoTimeLeftAria}
+              className={`flex items-center gap-1.5 px-2.5 h-9 rounded-xl border text-xs font-mono font-bold transition-colors ${
+                remainingDemoSec <= 10
+                  ? 'bg-amber-500/20 border-amber-400/70 text-amber-300 animate-pulse'
+                  : 'bg-slate-950 border-slate-800 text-slate-200'
+              }`}
+            >
+              <Timer className="w-3.5 h-3.5 text-amber-400" aria-hidden="true" />
+              <span>{formatCountdown(remainingDemoSec)}</span>
+            </div>
+          )}
 
           {/* Score View Mode Toggle (OSMD Notation vs Staff Highlight with HighlightOverlay) */}
           <div
@@ -1643,6 +1824,21 @@ function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
           </aside>
         )}
 
+        {/* Pastilla discreta de cuenta regresiva durante el modo reproducción maximizado */}
+        {isPlayingFocusMode && remainingDemoSec !== null && !demoExpired && (
+          <div
+            aria-label={copy.demoTimeLeftAria}
+            className={`fixed top-3 right-3 z-40 px-3 py-1.5 rounded-full border backdrop-blur-md text-xs font-mono font-bold flex items-center gap-1.5 shadow-lg transition-colors pointer-events-none ${
+              remainingDemoSec <= 10
+                ? 'bg-amber-500/25 border-amber-400/70 text-amber-200 animate-pulse'
+                : 'bg-slate-950/75 border-slate-700/70 text-slate-200'
+            }`}
+          >
+            <Timer className="w-3.5 h-3.5 text-amber-400" aria-hidden="true" />
+            <span>{formatCountdown(remainingDemoSec)}</span>
+          </div>
+        )}
+
         {/* Botón flotante único de Pausa durante el modo reproducción maximizado */}
         {isPlayingFocusMode && role === 'director' && (
           <button
@@ -1864,6 +2060,61 @@ function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
           <div className="p-5 overflow-y-auto">{qrPanelContent}</div>
         </dialog>
       )}
+
+      {/* Thank-You & Account Creation Invitation Modal after 1-minute Demo */}
+      <dialog
+        ref={expiredDialogRef}
+        aria-labelledby={expiredDialogTitleId}
+        onCancel={(e) => {
+          e.preventDefault()
+          handleGoHome()
+        }}
+        className="m-auto w-[min(92vw,480px)] rounded-2xl border border-amber-500/40 bg-[#0f172a] text-slate-100 p-0 shadow-2xl shadow-black/80 backdrop:bg-slate-950/85 backdrop:backdrop-blur-md open:flex flex-col overflow-hidden"
+      >
+        <div className="p-6 sm:p-7 flex flex-col items-center text-center gap-4">
+          <div className="w-14 h-14 rounded-2xl bg-amber-500/15 border border-amber-400/40 flex items-center justify-center text-amber-400 shadow-lg shadow-amber-500/15">
+            <Sparkles className="w-7 h-7" aria-hidden="true" />
+          </div>
+
+          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-500/15 border border-amber-500/30 text-[11px] font-bold uppercase tracking-wider text-amber-300">
+            <Timer className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>{copy.expiredBadge}</span>
+          </span>
+
+          <h2 id={expiredDialogTitleId} className="text-xl sm:text-2xl font-extrabold text-white tracking-tight">
+            {copy.expiredTitle}
+          </h2>
+
+          <p className="text-sm text-slate-300 leading-relaxed max-w-md">
+            {role === 'director' ? copy.expiredBodyDirector : copy.expiredBodyPerformer}
+          </p>
+
+          <div className="w-full flex flex-col gap-2.5 pt-2">
+            <button
+              type="button"
+              onClick={handleGoToSignup}
+              className="w-full min-h-12 px-5 rounded-xl bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 font-bold text-sm flex items-center justify-center gap-2 shadow-lg shadow-amber-500/25 transition-all cursor-pointer"
+            >
+              <Sparkles className="w-4 h-4" aria-hidden="true" />
+              <span>{copy.expiredPrimaryCta}</span>
+              <ArrowRight className="w-4 h-4" aria-hidden="true" />
+            </button>
+
+            <button
+              type="button"
+              onClick={handleGoHome}
+              className="w-full min-h-12 px-5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 hover:text-white font-semibold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
+            >
+              <Home className="w-4 h-4" aria-hidden="true" />
+              <span>{copy.expiredSecondaryCta}</span>
+            </button>
+          </div>
+
+          <p className="text-xs font-mono text-slate-400 pt-1">
+            {copy.expiredRedirectNote}
+          </p>
+        </div>
+      </dialog>
     </main>
   )
 }
