@@ -2,6 +2,8 @@ import {
   startRegistration,
   startAuthentication,
   browserSupportsWebAuthn,
+  browserSupportsWebAuthnAutofill,
+  WebAuthnAbortService,
 } from '@simplewebauthn/browser'
 import { createBrowserClient } from '@music-flow/supabase'
 
@@ -33,6 +35,60 @@ export async function isPlatformAuthenticatorAvailable(): Promise<boolean> {
     return await window.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()
   } catch {
     return false
+  }
+}
+
+/**
+ * Comprueba si el navegador soporta Conditional UI (autorrelleno de Passkeys
+ * en la barra del teclado en iOS/iPadOS/macOS Safari y Chrome).
+ */
+export async function isConditionalMediationAvailable(): Promise<boolean> {
+  if (typeof window === 'undefined' || !window.PublicKeyCredential) return false
+  try {
+    const pkc = window.PublicKeyCredential as unknown as {
+      getClientCapabilities?: () => Promise<Record<string, boolean>>
+    }
+    if (typeof pkc.getClientCapabilities === 'function') {
+      const capabilities = await pkc.getClientCapabilities()
+      if (typeof capabilities?.conditionalGet === 'boolean') {
+        return capabilities.conditionalGet
+      }
+    }
+    return await browserSupportsWebAuthnAutofill()
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Cancela cualquier ceremonia WebAuthn en curso (incluyendo Conditional UI en espera).
+ */
+export function abortConditionalPasskeyAutofill(): void {
+  try {
+    WebAuthnAbortService.cancelCeremony()
+  } catch {
+    // Ignore abort errors
+  }
+}
+
+/**
+ * Notifica al gestor de contraseñas / iCloud Keychain si una credencial ya no existe
+ * en el servidor (WebAuthn Signal API con feature-detection).
+ */
+async function signalUnknownCredentialSafe(
+  rpId: string | undefined,
+  credentialId: string | undefined
+): Promise<void> {
+  if (typeof window === 'undefined' || !rpId || !credentialId) return
+  try {
+    const pkc = window.PublicKeyCredential as unknown as {
+      signalUnknownCredential?: (opts: { rpId: string; credentialId: string }) => Promise<void>
+    }
+    if (typeof pkc?.signalUnknownCredential === 'function') {
+      await pkc.signalUnknownCredential({ rpId, credentialId })
+    }
+  } catch {
+    // Progressive enhancement: ignore unsupported or rejected signal calls
   }
 }
 
@@ -128,18 +184,32 @@ export async function performWebAuthnRegister(params: {
     }
 
     // 3. Enviar attestation al servidor para verificar y guardar
-    const resVerify = await fetch('/api/auth/webauthn/register-verify', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        response: registrationResponse,
-        email: params.email,
-        fullName: params.fullName,
-      }),
-    })
+    let resVerify: Response
+    try {
+      resVerify = await fetch('/api/auth/webauthn/register-verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          response: registrationResponse,
+          email: params.email,
+          fullName: params.fullName,
+        }),
+      })
+    } catch (verifyNetworkErr: any) {
+      await signalUnknownCredentialSafe(dataOptions.options?.rp?.id, registrationResponse?.id)
+      return {
+        ok: false,
+        error:
+          verifyNetworkErr?.message ||
+          (isEn
+            ? 'Network error while verifying Passkey registration.'
+            : 'Error de red al verificar el registro de la Passkey.'),
+      }
+    }
 
     const dataVerify = await resVerify.json()
     if (!resVerify.ok || !dataVerify.ok) {
+      await signalUnknownCredentialSafe(dataOptions.options?.rp?.id, registrationResponse?.id)
       return {
         ok: false,
         error:
@@ -277,6 +347,9 @@ export async function performWebAuthnLogin(params?: {
 
     const dataVerify = await resVerify.json()
     if (!resVerify.ok || !dataVerify.ok) {
+      if (resVerify.status === 404) {
+        await signalUnknownCredentialSafe(dataOptions.options?.rpId, authenticationResponse?.id)
+      }
       return {
         ok: false,
         error:
@@ -317,5 +390,85 @@ export async function performWebAuthnLogin(params?: {
           ? 'Unexpected error signing in with Passkey.'
           : 'Error inesperado al iniciar sesión con Passkey.'),
     }
+  }
+}
+
+/**
+ * Inicia Conditional UI (autorrelleno de Passkeys en el campo de correo).
+ * Muestra Face ID / Touch ID en la barra de sugerencias de Safari/iOS/macOS
+ * sin abrir un diálogo bloqueante.
+ */
+export async function startConditionalPasskeyAutofill(): Promise<WebAuthnAuthResult | null> {
+  const supported = await isConditionalMediationAvailable()
+  if (!supported) return null
+
+  const isEn = isEnglishLocale()
+  const supabase = createBrowserClient()
+
+  try {
+    const resOptions = await fetch('/api/auth/webauthn/login-options', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    })
+    const dataOptions = await resOptions.json()
+    if (!resOptions.ok || !dataOptions.ok || !dataOptions.options) {
+      return null
+    }
+
+    let authenticationResponse: any
+    try {
+      authenticationResponse = await startAuthentication({
+        optionsJSON: dataOptions.options,
+        useBrowserAutofill: true,
+      })
+    } catch (err: any) {
+      // AbortError / NotAllowedError son esperados al cambiar de vista o pulsar el botón explícito
+      if (err?.name === 'AbortError' || err?.name === 'NotAllowedError') {
+        return { ok: false, cancelled: true }
+      }
+      return null
+    }
+
+    const resVerify = await fetch('/api/auth/webauthn/login-verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        response: authenticationResponse,
+      }),
+    })
+
+    const dataVerify = await resVerify.json()
+    if (!resVerify.ok || !dataVerify.ok) {
+      if (resVerify.status === 404) {
+        await signalUnknownCredentialSafe(dataOptions.options?.rpId, authenticationResponse?.id)
+      }
+      return {
+        ok: false,
+        error:
+          dataVerify.error ||
+          (isEn ? 'Could not authenticate Passkey.' : 'No se pudo autenticar la Passkey.'),
+      }
+    }
+
+    const { token_hash, user } = dataVerify
+    const { error: otpError } = await supabase.auth.verifyOtp({
+      token_hash,
+      type: 'magiclink',
+    })
+
+    if (otpError) {
+      return {
+        ok: false,
+        error:
+          (isEn
+            ? 'Passkey confirmed but session failed: '
+            : 'Passkey confirmada pero falló la sesión: ') + otpError.message,
+      }
+    }
+
+    return { ok: true, user }
+  } catch {
+    return null
   }
 }

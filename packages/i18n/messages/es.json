@@ -118,7 +118,7 @@
     "manualInstallFallback": "Abre el menú de tu navegador y selecciona \"Instalar aplicación\" o \"Añadir a pantalla de inicio\"."
   },
   "home": {
-    "badge": "Lectura Sincronizada PWA",
+    "badge": "Lectura Sincronizada",
     "signOutTitle": "Cerrar sesión",
     "heroDesc": "Lectura digital de partituras para orquestas. El Director controla el avance en tiempo real y resalta el pentagrama de cada músico en su atril.",
     "authPromptPrefix": "Para unirte a una sala, iniciar como director o ver tu biblioteca debes",
@@ -945,5 +945,24 @@
     "addCameraPage": "Capturar otra página",
     "addGalleryPage": "Añadir desde galería",
     "importPagesBtn": "Importar partitura ({count} {count, plural, one {pág.} other {págs.}})"
+  },
+  "userMenu": {
+    "openMenuAria": "Abrir menú de usuario",
+    "avatarAlt": "Avatar de {name}",
+    "musicianFallback": "Músico",
+    "goToLibrary": "Ir a mi librería",
+    "uploadScore": "Subir partitura",
+    "joinRoom": "Unirse a una sala",
+    "myPlan": "Mostrar mi Plan",
+    "planFreeTrial": "Prueba ({days}d)",
+    "planFree": "Plan Gratuito",
+    "planCourtesy": "Cortesía",
+    "enablePasskey": "Activar acceso rápido (Passkey)",
+    "passkeyRegistering": "Configurando Passkey…",
+    "passkeyActivated": "Passkey activado",
+    "installStandApp": "Instalar en atril (PWA)",
+    "switchLanguage": "Cambiar idioma a English",
+    "signOut": "Cerrar sesión",
+    "signingOut": "Cerrando sesión…"
   }
 }

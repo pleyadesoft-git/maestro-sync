@@ -56,7 +56,7 @@ export async function POST(req: NextRequest) {
       expectedChallenge: challengeData.challenge,
       expectedOrigin: expectedOrigins,
       expectedRPID: rpID,
-      requireUserVerification: false,
+      requireUserVerification: challengeData.expectedUserVerification === 'required',
     })
 
     if (!verification.verified || !verification.registrationInfo) {

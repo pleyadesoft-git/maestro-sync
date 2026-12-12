@@ -118,7 +118,7 @@
     "manualInstallFallback": "Open your browser menu and select \"Install app\" or \"Add to Home Screen\"."
   },
   "home": {
-    "badge": "Synchronized Reading PWA",
+    "badge": "Synchronized Reading",
     "signOutTitle": "Sign out",
     "heroDesc": "Digital sheet music reading for orchestras. The Conductor controls progress in real time and highlights each musician's staff on their stand.",
     "authPromptPrefix": "To join a room, start as conductor, or view your library you must",
@@ -945,5 +945,24 @@
     "addCameraPage": "Capture another page",
     "addGalleryPage": "Add from gallery",
     "importPagesBtn": "Import score ({count} {count, plural, one {pg.} other {pgs.}})"
+  },
+  "userMenu": {
+    "openMenuAria": "Open user menu",
+    "avatarAlt": "{name}'s avatar",
+    "musicianFallback": "Musician",
+    "goToLibrary": "Go to my library",
+    "uploadScore": "Upload score",
+    "joinRoom": "Join a room",
+    "myPlan": "Show my Plan",
+    "planFreeTrial": "Trial ({days}d)",
+    "planFree": "Free Plan",
+    "planCourtesy": "Courtesy",
+    "enablePasskey": "Enable quick sign-in (Passkey)",
+    "passkeyRegistering": "Setting up Passkey…",
+    "passkeyActivated": "Passkey enabled",
+    "installStandApp": "Install on stand (PWA)",
+    "switchLanguage": "Switch language to Español",
+    "signOut": "Sign out",
+    "signingOut": "Signing out…"
   }
 }

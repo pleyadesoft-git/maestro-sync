@@ -26,26 +26,48 @@ export async function POST(req: NextRequest) {
       .maybeSingle()
 
     const isSuper = isSuperAdminEmail(user.email)
+    const googleIdentity = Array.isArray(user.identities)
+      ? user.identities.find((id) => id.provider === 'google')
+      : null
+    const oauthAvatarCandidate =
+      user.user_metadata?.avatar_url ||
+      user.user_metadata?.picture ||
+      googleIdentity?.identity_data?.avatar_url ||
+      googleIdentity?.identity_data?.picture ||
+      null
+    const oauthAvatarUrl =
+      typeof oauthAvatarCandidate === 'string' && /^https?:\/\//i.test(oauthAvatarCandidate.trim())
+        ? oauthAvatarCandidate.trim()
+        : null
 
     if (existing) {
+      const updates: { is_platform_admin?: boolean; avatar_url?: string | null } = {}
       if (isSuper && !existing.is_platform_admin) {
-        await supabase
-          .from('profiles')
-          .update({ is_platform_admin: true })
-          .eq('id', user.id)
+        updates.is_platform_admin = true
         existing.is_platform_admin = true
+      }
+      if (oauthAvatarUrl && existing.avatar_url !== oauthAvatarUrl) {
+        updates.avatar_url = oauthAvatarUrl
+        existing.avatar_url = oauthAvatarUrl
+      }
+      if (Object.keys(updates).length > 0) {
+        await supabase.from('profiles').update(updates).eq('id', user.id)
       }
       return NextResponse.json({ ok: true, profile: existing })
     }
 
     const defaultName =
-      user.user_metadata?.full_name || user.email?.split('@')[0] || 'Usuario'
+      user.user_metadata?.full_name ||
+      user.user_metadata?.name ||
+      user.email?.split('@')[0] ||
+      'Usuario'
 
     const { data: created, error: createError } = await supabase
       .from('profiles')
       .upsert({
         id: user.id,
         full_name: defaultName,
+        avatar_url: oauthAvatarUrl,
         preferred_language: 'es',
         is_platform_admin: isSuper,
       })

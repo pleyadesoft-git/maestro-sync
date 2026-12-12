@@ -17,7 +17,7 @@ export async function POST(req: NextRequest) {
     }
 
     const origin = getPublicOrigin(req, 3002)
-    const redirectTo = `${origin}/auth/confirm?next=/${locale}/library`
+    const redirectTo = `${origin}/${locale}/auth/confirm?next=/${locale}/library`
 
     const supabaseAdmin = createServiceRoleClient()
     const user = await findUserByEmail(supabaseAdmin, email)

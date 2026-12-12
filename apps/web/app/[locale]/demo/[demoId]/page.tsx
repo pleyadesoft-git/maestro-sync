@@ -418,6 +418,7 @@ function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
   )
   const [copied, setCopied] = useState(false)
   const [showDesktopQrPanel, setShowDesktopQrPanel] = useState(true)
+  const demoRootRef = useRef<HTMLElement | null>(null)
   const qrDialogRef = useRef<HTMLDialogElement | null>(null)
   const qrDialogTitleId = useId()
   const systemRowRefs = useRef<Array<HTMLDivElement | null>>([])
@@ -708,9 +709,35 @@ function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
     }
   }, [activeSystemBandIndex, scoreView])
 
+  const isPlayingFocusMode = status === 'playing'
+
+  // Al salir del modo reproducción (Pausa / Stop / Fin), salir automáticamente de pantalla completa
+  useEffect(() => {
+    if (isPlayingFocusMode) return
+    if (typeof document !== 'undefined' && document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {
+        /* ignore */
+      })
+    }
+  }, [isPlayingFocusMode])
+
   // Director playback actions
   const handlePlay = useCallback(() => {
     if (role !== 'director') return
+    if (qrDialogRef.current?.open) {
+      qrDialogRef.current.close()
+    }
+    // Maximizar ventana/viewport con Fullscreen API (si el navegador lo permite)
+    try {
+      const targetEl = demoRootRef.current || document.documentElement
+      if (targetEl && !document.fullscreenElement && typeof targetEl.requestFullscreen === 'function') {
+        void targetEl.requestFullscreen().catch(() => {
+          /* fallback: la UI igualmente ocupa 100dvh x 100vw sin controles */
+        })
+      }
+    } catch {
+      /* ignore */
+    }
     const nowIso = new Date().toISOString()
     const startMeasure =
       statusRef.current === 'stopped' || statusRef.current === 'ended'
@@ -727,6 +754,11 @@ function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
 
   const handlePause = useCallback(() => {
     if (role !== 'director') return
+    if (typeof document !== 'undefined' && document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {
+        /* ignore */
+      })
+    }
     const nowIso = new Date().toISOString()
     void broadcastPlayback({
       status: 'paused',
@@ -1108,8 +1140,12 @@ function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
   )
 
   return (
-    <main className="h-dvh min-h-0 bg-[#0b0f17] flex flex-col text-slate-100 select-none overflow-hidden">
-      {/* Top Stand-Ready Header */}
+    <main
+      ref={demoRootRef}
+      className="h-dvh min-h-0 bg-[#0b0f17] flex flex-col text-slate-100 select-none overflow-hidden"
+    >
+      {/* Top Stand-Ready Header — oculto durante la reproducción para maximizar viewport */}
+      {!isPlayingFocusMode && (
       <header className="min-h-14 sm:min-h-16 shrink-0 border-b border-slate-800 bg-[#0f172a]/95 backdrop-blur-md px-3 sm:px-5 py-2 flex flex-wrap items-center justify-between gap-2 z-20">
         {/* Left: Back + Title + Room Badge */}
         <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
@@ -1151,22 +1187,16 @@ function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
           <div className="inline-flex items-center gap-1.5 px-2.5 h-10 rounded-xl bg-slate-950 border border-slate-800 text-xs">
             <Radio
               className={`w-3.5 h-3.5 ${
-                status === 'playing'
-                  ? 'text-amber-400 animate-pulse'
-                  : connectionState === 'live'
-                    ? 'text-emerald-400'
-                    : 'text-slate-500'
+                connectionState === 'live' ? 'text-emerald-400' : 'text-slate-500'
               }`}
               aria-hidden="true"
             />
             <span className="font-semibold text-slate-200 hidden md:inline">
-              {status === 'playing'
-                ? copy.playbackLabels.playing
-                : connectionState === 'live'
-                  ? copy.statusLive
-                  : connectionState === 'connecting'
-                    ? copy.statusConnecting
-                    : copy.statusLocal}
+              {connectionState === 'live'
+                ? copy.statusLive
+                : connectionState === 'connecting'
+                  ? copy.statusConnecting
+                  : copy.statusLocal}
             </span>
             <span className="text-[11px] font-mono text-amber-300 border-l border-slate-800 pl-1.5">
               {copy.connectedStands}
@@ -1248,9 +1278,10 @@ function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
           <LanguageSwitcher compact />
         </div>
       </header>
+      )}
 
-      {/* Performer Instrument Selector Bar (Tactile >= 48px touch targets) */}
-      {role === 'performer' && (
+      {/* Performer Instrument Selector Bar (Tactile >= 48px touch targets) — oculto durante Play */}
+      {role === 'performer' && !isPlayingFocusMode && (
         <div className="shrink-0 border-b border-slate-800/90 bg-slate-900/80 px-3 sm:px-5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 z-10">
           <div className="flex items-center gap-2 overflow-x-auto pb-0.5 sm:pb-0">
             {DEMO_INSTRUMENTS.map((inst) => {
@@ -1298,12 +1329,22 @@ function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
       )}
 
       {/* Main Content Area: Score Stand + Optional Desktop QR Sidebar */}
-      <div className="flex-1 min-h-0 flex overflow-hidden">
-        {/* Score Canvas */}
-        <div className="flex-1 min-w-0 min-h-0 p-2 sm:p-4 flex flex-col overflow-hidden">
-          <div className="flex-1 min-h-0 w-full max-w-5xl mx-auto bg-[#0f172a]/95 border border-slate-800 rounded-2xl relative p-2.5 sm:p-4 shadow-2xl flex flex-col overflow-hidden">
-            {/* Director quick part-preview bar */}
-            {role === 'director' && (
+      <div className="flex-1 relative min-h-0 flex overflow-hidden">
+        {/* Score Canvas — maximizado a 100% del viewport durante Play */}
+        <div
+          className={`flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden ${
+            isPlayingFocusMode ? 'p-0' : 'p-2 sm:p-4'
+          }`}
+        >
+          <div
+            className={`flex-1 min-h-0 w-full relative flex flex-col overflow-hidden ${
+              isPlayingFocusMode
+                ? 'max-w-none bg-[#0b0f17] border-0 rounded-none p-0 sm:p-1 shadow-none'
+                : 'max-w-5xl mx-auto bg-[#0f172a]/95 border border-slate-800 rounded-2xl p-2.5 sm:p-4 shadow-2xl'
+            }`}
+          >
+            {/* Director quick part-preview bar — oculto durante Play */}
+            {role === 'director' && !isPlayingFocusMode && (
               <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 pb-2 mb-2 border-b border-slate-800/80">
                 <div className="flex items-center gap-1.5 overflow-x-auto">
                   <span className="text-[11px] font-semibold text-slate-400 mr-1 shrink-0">
@@ -1367,6 +1408,7 @@ function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
                 activeMeasure={currentMeasure}
                 selectedInstrument={selectedInstrument}
                 systems={DEMO_SCORE_SYSTEMS}
+                focusMode={isPlayingFocusMode}
                 deviceLayout={deviceLayout}
                 musicXml={DEMO_BEETHOVEN_MUSICXML}
                 labels={{
@@ -1507,7 +1549,8 @@ function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
               </div>
             )}
 
-            {/* Floating Live Measure & Tempo Pill */}
+            {/* Floating Live Measure & Tempo Pill — oculto durante Play */}
+            {!isPlayingFocusMode && (
             <div className="absolute bottom-3 right-3 sm:bottom-4 sm:right-5 z-10 bg-slate-950/90 backdrop-blur-md px-3.5 py-2 rounded-xl border border-slate-800 flex items-center gap-3 shadow-xl">
               <div className="flex flex-col">
                 <span className="text-[10px] text-slate-400 uppercase tracking-wider font-semibold">
@@ -1531,11 +1574,12 @@ function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
                 </span>
               </div>
             </div>
+            )}
           </div>
         </div>
 
-        {/* Desktop Collapsible QR & 2nd Screen Side Panel (Director only) */}
-        {role === 'director' && showDesktopQrPanel && (
+        {/* Desktop Collapsible QR & 2nd Screen Side Panel (Director only) — oculto durante Play */}
+        {role === 'director' && showDesktopQrPanel && !isPlayingFocusMode && (
           <aside
             aria-label={copy.qrPanelTitle}
             className="hidden xl:flex w-[340px] shrink-0 border-l border-slate-800 bg-[#0f172a]/95 p-5 flex-col overflow-y-auto"
@@ -1557,10 +1601,23 @@ function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
             {qrPanelContent}
           </aside>
         )}
+
+        {/* Botón flotante único de Pausa durante el modo reproducción maximizado */}
+        {isPlayingFocusMode && role === 'director' && (
+          <button
+            type="button"
+            onClick={handlePause}
+            aria-label={copy.pauseAria}
+            title={copy.pauseAria}
+            className="fixed bottom-5 right-5 z-40 w-14 h-14 rounded-full bg-amber-500/95 hover:bg-amber-400 active:scale-95 text-slate-950 flex items-center justify-center shadow-2xl shadow-amber-500/35 ring-2 ring-amber-300/60 backdrop-blur-md transition-all cursor-pointer touch-manipulation"
+          >
+            <Pause className="w-7 h-7 fill-current" aria-hidden="true" />
+          </button>
+        )}
       </div>
 
-      {/* Bottom Toolbar: Director Controls (>= 48px) OR Performer Status Bar */}
-      {role === 'director' ? (
+      {/* Bottom Toolbar: Director Controls (>= 48px) OR Performer Status Bar — oculto durante la reproducción */}
+      {!isPlayingFocusMode && (role === 'director' ? (
         <footer className="shrink-0 border-t border-slate-800 bg-[#0f172a]/95 backdrop-blur-md px-3 sm:px-6 py-2.5 z-20">
           <div className="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-3">
             {/* Transport & Measure Seek Controls (all >= 48px touch targets) */}
@@ -1586,27 +1643,15 @@ function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
                 <span>-1</span>
               </button>
 
-              {status === 'playing' ? (
-                <button
-                  type="button"
-                  onClick={handlePause}
-                  aria-label={copy.pauseAria}
-                  className="min-h-12 min-w-12 px-5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm flex items-center justify-center gap-2 shadow-lg shadow-amber-500/25 transition-all cursor-pointer"
-                >
-                  <Pause className="w-5 h-5 fill-current" aria-hidden="true" />
-                  <span className="hidden sm:inline">{isEn ? 'Pause' : 'Pausa'}</span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={handlePlay}
-                  aria-label={copy.playAria}
-                  className="min-h-12 min-w-12 px-5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm flex items-center justify-center gap-2 shadow-lg shadow-amber-500/25 transition-all cursor-pointer"
-                >
-                  <Play className="w-5 h-5 fill-current ml-0.5" aria-hidden="true" />
-                  <span className="hidden sm:inline">{isEn ? 'Play' : 'Iniciar'}</span>
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={handlePlay}
+                aria-label={copy.playAria}
+                className="min-h-12 min-w-12 px-5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm flex items-center justify-center gap-2 shadow-lg shadow-amber-500/25 transition-all cursor-pointer"
+              >
+                <Play className="w-5 h-5 fill-current ml-0.5" aria-hidden="true" />
+                <span className="hidden sm:inline">{isEn ? 'Play' : 'Iniciar'}</span>
+              </button>
 
               <button
                 type="button"
@@ -1688,14 +1733,8 @@ function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
         <footer className="shrink-0 border-t border-slate-800 bg-[#0f172a]/95 backdrop-blur-md px-4 py-3 z-20">
           <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 text-xs sm:text-sm">
-              <span
-                className={`w-2.5 h-2.5 rounded-full ${
-                  status === 'playing' ? 'bg-amber-400 animate-pulse' : 'bg-emerald-400'
-                }`}
-              />
-              <span className="font-semibold text-slate-200">
-                {status === 'playing' ? copy.performerPlaying : copy.performerWaiting}
-              </span>
+              <span className="w-2.5 h-2.5 rounded-full bg-emerald-400" />
+              <span className="font-semibold text-slate-200">{copy.performerWaiting}</span>
             </div>
 
             <Link
@@ -1707,7 +1746,7 @@ function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
             </Link>
           </div>
         </footer>
-      )}
+      ))}
 
       {/* Native Modal Dialog for QR & 2nd Screen (light-dismiss closedby="any" + Safari fallback) */}
       {role === 'director' && (

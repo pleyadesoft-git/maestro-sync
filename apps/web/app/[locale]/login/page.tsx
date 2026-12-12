@@ -30,6 +30,8 @@ import {
   performWebAuthnRegister,
   performWebAuthnLogin,
   isWebAuthnSupported,
+  startConditionalPasskeyAutofill,
+  abortConditionalPasskeyAutofill,
 } from '../../../lib/webauthn-client'
 import { CopyrightNotice } from '../../components/CopyrightNotice'
 import LanguageSwitcher from '../../components/LanguageSwitcher'
@@ -317,8 +319,42 @@ export default function LoginPage({ params }: { params: Promise<{ locale: string
     router.push(safeNextUrl)
   }
 
+  const finishLoginRef = useRef(finishLogin)
+  useEffect(() => {
+    finishLoginRef.current = finishLogin
+  })
+
+  // --- Conditional UI (Autorrelleno nativo de Face ID / Touch ID en Safari/iOS/macOS) ---
+  useEffect(() => {
+    if (mode !== 'login') {
+      abortConditionalPasskeyAutofill()
+      return
+    }
+
+    let cancelled = false
+    void (async () => {
+      const result = await startConditionalPasskeyAutofill()
+      if (cancelled || !result || result.cancelled) return
+      if (!result.ok || !result.user) {
+        if (result.error) {
+          setErrorMessage(result.error)
+        }
+        return
+      }
+      setLoading(true)
+      setPasskeyStatus(t('passkeyGranted'))
+      await finishLoginRef.current(result.user.id, result.user.email || '')
+    })()
+
+    return () => {
+      cancelled = true
+      abortConditionalPasskeyAutofill()
+    }
+  }, [mode, t])
+
   // --- WebAuthn / Passkeys: Login ---
   const handlePasskeyLogin = async () => {
+    abortConditionalPasskeyAutofill()
     setErrorMessage(null)
     setInfoMessage(null)
     setPasskeyStatus(t('passkeyStarting'))
@@ -481,7 +517,7 @@ export default function LoginPage({ params }: { params: Promise<{ locale: string
             : safeNextUrl
         const redirectTo =
           typeof window !== 'undefined'
-            ? `${window.location.origin}/auth/confirm?next=${encodeURIComponent(postConfirmNext)}`
+            ? `${window.location.origin}/${locale}/auth/confirm?next=${encodeURIComponent(postConfirmNext)}`
             : undefined
 
         const { data, error } = await supabase.auth.signUp({
@@ -501,10 +537,10 @@ export default function LoginPage({ params }: { params: Promise<{ locale: string
           return
         }
 
-        // Si el usuario ya estaba registrado en Supabase, identities viene vacío
+        // Si el usuario ya estaba registrado en Supabase, identities viene vacío:
+        // mantener al usuario en la vista actual con el mensaje claro (sin redirigir de golpe al login)
         if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
           setErrorMessage(t('errAlreadyRegisteredPasskey'))
-          setMode('login')
           return
         }
 
@@ -1467,7 +1503,8 @@ export default function LoginPage({ params }: { params: Promise<{ locale: string
                     label={t('emailLabel')}
                     type="email"
                     required
-                    autoComplete="email"
+                    autoComplete={mode === 'login' ? 'username webauthn' : 'email'}
+                    autoFocus={mode === 'login'}
                     placeholder={t('emailPlaceholder')}
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}

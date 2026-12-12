@@ -1,10 +1,12 @@
 import '../globals.css'
 import React from 'react'
 import type { Metadata, Viewport } from 'next'
+import Script from 'next/script'
 import { NextIntlClientProvider } from 'next-intl'
 import { messages } from '@music-flow/i18n'
 import PWAUpdateNotification from '../components/PWAUpdateNotification'
 import PWAInstallPrompt from '../components/PWAInstallPrompt'
+import UserAvatarMenu from '../components/UserAvatarMenu'
 
 export const viewport: Viewport = {
   themeColor: '#0f172a',
@@ -57,19 +59,16 @@ export default async function RootLayout({
 
   return (
     <html lang={locale} className="dark" suppressHydrationWarning>
-      <head>
-        <script
-          dangerouslySetInnerHTML={{
-            __html: `window.addEventListener('beforeinstallprompt',function(e){e.preventDefault();window.__deferredInstallPrompt=e;});`,
-          }}
-        />
-      </head>
       <body
         className="min-h-screen bg-slate-950 text-slate-100 selection:bg-amber-500 selection:text-slate-950 antialiased"
         suppressHydrationWarning
       >
+        <Script id="pwa-beforeinstallprompt" strategy="beforeInteractive">
+          {`window.addEventListener('beforeinstallprompt',function(e){e.preventDefault();window.__deferredInstallPrompt=e;});`}
+        </Script>
         <NextIntlClientProvider locale={locale} messages={currentMessages}>
           {children}
+          <UserAvatarMenu />
           <PWAInstallPrompt />
           <PWAUpdateNotification />
         </NextIntlClientProvider>

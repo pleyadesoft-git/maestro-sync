@@ -19,6 +19,7 @@ export interface WebAuthnChallengeCookie {
   type: 'register' | 'login'
   email?: string
   userId?: string
+  expectedUserVerification?: 'required' | 'preferred' | 'discouraged'
   timestamp: number
 }
 

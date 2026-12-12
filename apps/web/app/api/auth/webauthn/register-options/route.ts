@@ -60,6 +60,8 @@ export async function POST(req: NextRequest) {
       Buffer.from(existingUser?.id || `new_${effectiveEmail}`)
     )
 
+    const expectedUserVerification = 'required' as const
+
     const options = await generateRegistrationOptions({
       rpName,
       rpID,
@@ -70,8 +72,9 @@ export async function POST(req: NextRequest) {
       excludeCredentials,
       timeout: 120000, // 2 minutos para permitir escaneo de QR y emparejamiento Bluetooth
       authenticatorSelection: {
-        residentKey: 'preferred',
-        userVerification: 'preferred',
+        residentKey: 'required',
+        requireResidentKey: true,
+        userVerification: expectedUserVerification,
         // NO restringir a 'platform' para permitir el flujo híbrido de código QR con teléfono
       },
     })
@@ -81,6 +84,7 @@ export async function POST(req: NextRequest) {
       type: 'register',
       email: effectiveEmail,
       userId: existingUser?.id,
+      expectedUserVerification,
       timestamp: Date.now(),
     }
 

@@ -39,17 +39,20 @@ export async function POST(req: NextRequest) {
       }
     }
 
+    const expectedUserVerification = 'required' as const
+
     const options = await generateAuthenticationOptions({
       rpID,
-      userVerification: 'preferred',
+      userVerification: expectedUserVerification,
       timeout: 120000, // 2 minutos para permitir lectura de QR, conexión BLE y respuesta de relay
-      allowCredentials,
+      allowCredentials: allowCredentials ?? [],
     })
 
     const challengePayload: WebAuthnChallengeCookie = {
       challenge: options.challenge,
       type: 'login',
       email: email || undefined,
+      expectedUserVerification,
       timestamp: Date.now(),
     }
 

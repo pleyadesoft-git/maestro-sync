@@ -101,7 +101,7 @@ export async function POST(req: NextRequest) {
         counter: targetPasskey.counter,
         transports: targetPasskey.transports as any,
       },
-      requireUserVerification: false,
+      requireUserVerification: challengeData.expectedUserVerification === 'required',
     })
 
     if (!verification.verified) {

@@ -308,7 +308,7 @@ export default function PWAUpdateNotification() {
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-4 left-4 z-40 inline-flex items-center gap-2 rounded-full bg-slate-900/95 border border-amber-500/40 px-3.5 py-2 text-xs font-medium text-amber-300 shadow-lg shadow-black/60 backdrop-blur-md"
+          className="fixed bottom-20 left-5 z-40 inline-flex items-center gap-2 rounded-full bg-slate-900/95 border border-amber-500/40 px-3.5 py-2 text-xs font-medium text-amber-300 shadow-lg shadow-black/60 backdrop-blur-md"
         >
           <WifiOff className="h-3.5 w-3.5 shrink-0 text-amber-400" aria-hidden="true" />
           <span>{t('offlineBanner')}</span>

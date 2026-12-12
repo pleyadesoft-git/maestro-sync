@@ -66,10 +66,23 @@ export async function GET(request: NextRequest) {
         (locale === 'en' ? 'User' : 'Usuario')
 
       const isSuper = isSuperAdminEmail(authedUser.email)
+      const googleIdentity = Array.isArray(authedUser.identities)
+        ? authedUser.identities.find((id: any) => id?.provider === 'google')
+        : null
+      const oauthAvatarCandidate =
+        authedUser.user_metadata?.avatar_url ||
+        authedUser.user_metadata?.picture ||
+        googleIdentity?.identity_data?.avatar_url ||
+        googleIdentity?.identity_data?.picture ||
+        null
+      const oauthAvatarUrl =
+        typeof oauthAvatarCandidate === 'string' && /^https?:\/\//i.test(oauthAvatarCandidate.trim())
+          ? oauthAvatarCandidate.trim()
+          : null
 
       const { data: existingProfile } = await admin
         .from('profiles')
-        .select('is_platform_admin')
+        .select('is_platform_admin, avatar_url')
         .eq('id', authedUser.id)
         .maybeSingle()
 
@@ -77,11 +90,21 @@ export async function GET(request: NextRequest) {
         await admin.from('profiles').insert({
           id: authedUser.id,
           full_name: defaultName,
+          avatar_url: oauthAvatarUrl,
           preferred_language: locale,
           is_platform_admin: isSuper,
         })
-      } else if (isSuper && !existingProfile.is_platform_admin) {
-        await admin.from('profiles').update({ is_platform_admin: true }).eq('id', authedUser.id)
+      } else {
+        const updates: { is_platform_admin?: boolean; avatar_url?: string | null } = {}
+        if (isSuper && !existingProfile.is_platform_admin) {
+          updates.is_platform_admin = true
+        }
+        if (oauthAvatarUrl && existingProfile.avatar_url !== oauthAvatarUrl) {
+          updates.avatar_url = oauthAvatarUrl
+        }
+        if (Object.keys(updates).length > 0) {
+          await admin.from('profiles').update(updates).eq('id', authedUser.id)
+        }
       }
     } catch {
       /* fallback silencioso */

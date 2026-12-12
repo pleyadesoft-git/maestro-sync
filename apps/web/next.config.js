@@ -104,6 +104,14 @@ const nextConfig = {
     return config
   },
   turbopack: {},
+  reactStrictMode: true,
+  allowedDevOrigins: [
+    "localhost",
+    "127.0.0.1",
+    "192.168.0.*",
+    "*.ngrok-free.dev",
+    "*.trycloudflare.com"
+  ]
 }
 
 module.exports = withPWA(withNextIntl(nextConfig))
