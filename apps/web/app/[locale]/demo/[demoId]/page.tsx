@@ -787,8 +787,14 @@ function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
       const bounded = Math.max(1, Math.min(DEMO_TOTAL_MEASURES, targetMeasure))
       const nowIso = new Date().toISOString()
       const isPlaying = statusRef.current === 'playing'
+      // Si estaba detenido o terminado, pasar a 'paused' en el compás elegido para que al pulsar Play arranque desde ahí
+      const nextStatus: DemoPlaybackStatus = isPlaying
+        ? 'playing'
+        : statusRef.current === 'stopped' || statusRef.current === 'ended'
+          ? 'paused'
+          : statusRef.current
       void broadcastPlayback({
-        status: isPlaying ? 'playing' : statusRef.current === 'stopped' ? 'paused' : statusRef.current,
+        status: nextStatus,
         tempoBpm: tempoRef.current,
         currentMeasure: bounded,
         playbackStartedAt: isPlaying ? nowIso : null,
@@ -964,6 +970,8 @@ function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
             nextMeasureAria: 'Next measure',
             tempoLabel: 'Live Tempo',
             measureLabel: 'Measure',
+            jumpToMeasureLabel: 'Go to m.',
+            jumpToMeasureAria: 'Jump to specific measure',
             loopNote: 'Auto-loop',
             directorPartLabel: 'View part:',
             systemLabel: 'System',
@@ -1021,6 +1029,8 @@ function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
             nextMeasureAria: 'Compás siguiente',
             tempoLabel: 'Tempo en vivo',
             measureLabel: 'Compás',
+            jumpToMeasureLabel: 'Ir al c.',
+            jumpToMeasureAria: 'Ir a un compás específico',
             loopNote: 'Bucle continuo',
             directorPartLabel: 'Ver parte:',
             systemLabel: 'Sistema',
@@ -1408,6 +1418,7 @@ function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
                 activeMeasure={currentMeasure}
                 selectedInstrument={selectedInstrument}
                 systems={DEMO_SCORE_SYSTEMS}
+                onMeasureSelect={role === 'director' ? handleSeek : undefined}
                 focusMode={isPlayingFocusMode}
                 deviceLayout={deviceLayout}
                 musicXml={DEMO_BEETHOVEN_MUSICXML}
@@ -1438,14 +1449,30 @@ function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
                         }`}
                       >
                         <div className="flex items-center justify-between text-[11px] font-mono mb-1">
-                          <span className="inline-flex items-center gap-1.5 text-slate-300 font-bold">
-                            <span className="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-amber-400">
-                              {band.rehearsalMark}
+                          {role === 'director' ? (
+                            <button
+                              type="button"
+                              onClick={() => handleSeek(band.measureStart)}
+                              title={`${copy.jumpToMeasureLabel} ${band.measureStart}`}
+                              className="inline-flex items-center gap-1.5 text-slate-300 hover:text-amber-300 font-bold cursor-pointer transition-colors"
+                            >
+                              <span className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-amber-500/20 border border-slate-700 hover:border-amber-400/60 text-amber-400">
+                                {band.rehearsalMark}
+                              </span>
+                              <span>
+                                {copy.systemLabel} {band.systemIndex + 1}
+                              </span>
+                            </button>
+                          ) : (
+                            <span className="inline-flex items-center gap-1.5 text-slate-300 font-bold">
+                              <span className="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-amber-400">
+                                {band.rehearsalMark}
+                              </span>
+                              <span>
+                                {copy.systemLabel} {band.systemIndex + 1}
+                              </span>
                             </span>
-                            <span>
-                              {copy.systemLabel} {band.systemIndex + 1}
-                            </span>
-                          </span>
+                          )}
                           <span className="text-slate-400">
                             {copy.measuresShort} {band.measureStart}–
                             {band.measureStart + band.measureCount - 1}
@@ -1503,15 +1530,13 @@ function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
                             {Array.from({ length: band.measureCount }).map((_, mOffset) => {
                               const mNum = band.measureStart + mOffset
                               const isCurrentMeasureCell = mNum === currentMeasure
-                              return (
-                                <div
-                                  key={mNum}
-                                  className={`relative h-full border-r border-slate-700/80 flex items-center justify-between px-1.5 ${
-                                    isCurrentMeasureCell && isSelectedStaff
-                                      ? 'bg-amber-400/20'
-                                      : ''
-                                  }`}
-                                >
+                              const cellClassName = `relative h-full border-r border-slate-700/80 flex items-center justify-between px-1.5 ${
+                                isCurrentMeasureCell && isSelectedStaff
+                                  ? 'bg-amber-400/20'
+                                  : ''
+                              }`
+                              const cellContent = (
+                                <>
                                   <span
                                     className={`text-[10px] font-mono z-10 ${
                                       isCurrentMeasureCell
@@ -1528,6 +1553,22 @@ function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
                                   >
                                     {mNum % 2 === 1 ? '𝄾 ♪♪♪' : '𝅗𝅥'}
                                   </span>
+                                </>
+                              )
+                              return role === 'director' ? (
+                                <button
+                                  key={mNum}
+                                  type="button"
+                                  onClick={() => handleSeek(mNum)}
+                                  title={`${copy.measureLabel} ${mNum}`}
+                                  aria-label={`${copy.measureLabel} ${mNum}`}
+                                  className={`${cellClassName} hover:bg-amber-400/15 focus-visible:outline-2 focus-visible:outline-amber-400 cursor-pointer transition-colors`}
+                                >
+                                  {cellContent}
+                                </button>
+                              ) : (
+                                <div key={mNum} className={cellClassName}>
+                                  {cellContent}
                                 </div>
                               )
                             })}
@@ -1673,6 +1714,56 @@ function DemoRoomInner({ locale, demoId }: DemoRoomInnerProps) {
                 <span>+1</span>
                 <ChevronRight className="w-4 h-4" aria-hidden="true" />
               </button>
+            </div>
+
+            {/* Direct Measure Jump & Rehearsal Marks (A, B, C, D) */}
+            <div className="flex items-center gap-2 bg-slate-950/90 border border-slate-800 rounded-xl px-2.5 py-1.5 min-h-12">
+              <label
+                htmlFor="demo-measure-jump"
+                className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 whitespace-nowrap"
+              >
+                {copy.jumpToMeasureLabel}
+              </label>
+              <select
+                id="demo-measure-jump"
+                value={currentMeasure}
+                onChange={(e) => handleSeek(Number(e.target.value))}
+                aria-label={copy.jumpToMeasureAria}
+                className="h-9 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-amber-300 font-mono text-xs font-bold px-2.5 focus:outline-none focus:border-amber-400 cursor-pointer"
+              >
+                {Array.from({ length: DEMO_TOTAL_MEASURES }, (_, idx) => {
+                  const m = idx + 1
+                  const mark = DEMO_SYSTEM_BANDS.find((b) => b.measureStart === m)?.rehearsalMark
+                  return (
+                    <option key={m} value={m}>
+                      {mark ? `${m} (${mark})` : `${m}`}
+                    </option>
+                  )
+                })}
+              </select>
+
+              <div className="hidden lg:flex items-center gap-1 pl-1 border-l border-slate-800">
+                {DEMO_SYSTEM_BANDS.map((band) => {
+                  const isActiveSection =
+                    currentMeasure >= band.measureStart &&
+                    currentMeasure < band.measureStart + band.measureCount
+                  return (
+                    <button
+                      key={band.rehearsalMark}
+                      type="button"
+                      onClick={() => handleSeek(band.measureStart)}
+                      title={`${band.rehearsalMark} — ${copy.measureLabel} ${band.measureStart}`}
+                      className={`h-8 px-2 rounded-lg font-mono text-xs font-bold transition-colors cursor-pointer ${
+                        isActiveSection
+                          ? 'bg-amber-500/20 text-amber-300 border border-amber-400/60'
+                          : 'bg-slate-900 hover:bg-slate-800 text-slate-300 hover:text-amber-300 border border-slate-800'
+                      }`}
+                    >
+                      {band.rehearsalMark}
+                    </button>
+                  )
+                })}
+              </div>
             </div>
 
             {/* Live Tempo BPM Slider (60 - 180 BPM) */}

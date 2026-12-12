@@ -680,6 +680,7 @@ export function MusicScoreSheet({
             showCursor={true}
             showControls={!focusMode}
             onScoreLoaded={onScoreLoaded}
+            onMeasureSelect={onMeasureSelect}
             labels={{
               loading: uiLabels.loadingScore,
               activePart: uiLabels.activePart,

@@ -78,6 +78,8 @@ export interface OsmdScoreViewerProps {
   showControls?: boolean
   /** Callback al completar la carga y parseo */
   onScoreLoaded?: (info: OsmdLoadedScoreInfo) => void
+  /** Permite al director hacer clic/tap en cualquier compás para saltar a ese compás */
+  onMeasureSelect?: (measureNumber: number) => void
   /** Callback en caso de error de carga */
   onError?: (err: Error) => void
   /** Etiquetas localizadas */
@@ -159,6 +161,7 @@ export function OsmdScoreViewer({
   darkMode = true,
   showControls = true,
   onScoreLoaded,
+  onMeasureSelect,
   onError,
   labels,
 }: OsmdScoreViewerProps) {
@@ -741,6 +744,79 @@ export function OsmdScoreViewer({
     setInternalZoom(DEFAULT_ZOOM_BY_LAYOUT[deviceLayout])
   }
 
+  // Permite hacer clic/tap en cualquier compás de la partitura OSMD para saltar a ese compás
+  const handleScoreClick = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      if (!onMeasureSelect || !isScoreReady) return
+      const osmd = osmdRef.current
+      const container = containerRef.current
+      if (!osmd || !container) return
+
+      // 1. Camino rápido exacto: grupos SVG generados por OSMD con id="osmd-m<index>-<staff>"
+      const targetEl = e.target as Element | null
+      const measureGroup = targetEl?.closest?.('[id^="osmd-m"]')
+      if (measureGroup?.id) {
+        const match = /^osmd-m(\d+)-/.exec(measureGroup.id)
+        if (match) {
+          const measureNum = Number(match[1]) + 1
+          if (Number.isFinite(measureNum) && measureNum >= 1) {
+            onMeasureSelect(measureNum)
+            return
+          }
+        }
+      }
+
+      // 2. Fallback geométrico por bounding boxes de MeasureList (cubre espacios entre pentagramas)
+      const measureList = osmd.GraphicSheet?.MeasureList
+      if (!measureList || measureList.length === 0) return
+
+      const rect = container.getBoundingClientRect()
+      const unitPx = 10 * (osmd.Zoom || currentZoom || 1)
+      if (unitPx <= 0) return
+
+      const clickX = (e.clientX - rect.left) / unitPx
+      const clickY = (e.clientY - rect.top) / unitPx
+
+      for (let mIdx = 0; mIdx < measureList.length; mIdx++) {
+        const staffMeasures = measureList[mIdx]
+        if (!staffMeasures || staffMeasures.length === 0) continue
+
+        let minLeft = Infinity
+        let maxRight = -Infinity
+        let minTop = Infinity
+        let maxBottom = -Infinity
+
+        for (const gm of staffMeasures) {
+          const ps = gm?.PositionAndShape
+          if (!ps?.AbsolutePosition) continue
+          const ax = ps.AbsolutePosition.x
+          const ay = ps.AbsolutePosition.y
+          const left = ax + (ps.BorderLeft ?? 0)
+          const right = ax + (ps.BorderRight ?? 0)
+          const top = ay + (ps.BorderTop ?? 0)
+          const bottom = ay + (ps.BorderBottom ?? 0)
+          if (left < minLeft) minLeft = left
+          if (right > maxRight) maxRight = right
+          if (top < minTop) minTop = top
+          if (bottom > maxBottom) maxBottom = bottom
+        }
+
+        if (
+          minLeft <= maxRight &&
+          minTop <= maxBottom &&
+          clickX >= minLeft - 0.5 &&
+          clickX <= maxRight + 0.5 &&
+          clickY >= minTop - 1.5 &&
+          clickY <= maxBottom + 1.5
+        ) {
+          onMeasureSelect(mIdx + 1)
+          return
+        }
+      }
+    },
+    [onMeasureSelect, isScoreReady, currentZoom]
+  )
+
   return (
     <div
       className={cn(
@@ -839,7 +915,11 @@ export function OsmdScoreViewer({
         <div
           ref={containerRef}
           data-testid="osmd-svg-container"
-          className="relative w-full min-h-full"
+          onClick={onMeasureSelect ? handleScoreClick : undefined}
+          className={cn(
+            'relative w-full min-h-full',
+            onMeasureSelect && isScoreReady && 'cursor-pointer'
+          )}
         />
       </div>
     </div>
