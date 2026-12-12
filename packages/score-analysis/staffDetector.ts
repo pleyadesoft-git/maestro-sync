@@ -42,7 +42,7 @@ export function detectStaffLines(buf: PixelBuffer): StaffLineGroup[] {
 
   // 1. Proyección Horizontal: suma de píxeles oscuros por fila
   const hpp = new Float32Array(height)
-  const DARK_THRESHOLD = 160 // Valor menor es más oscuro
+  const DARK_THRESHOLD = 185 // Tolerante a líneas finas anti-aliased en PDFs renderizados
 
   for (let y = 0; y < height; y++) {
     let darkCount = 0
@@ -99,13 +99,15 @@ export function detectStaffLines(buf: PixelBuffer): StaffLineGroup[] {
       Math.abs(d4 - avgSpacing)
     )
 
-    // Un pentagrama típico tiene espaciado entre 4px y 35px y variación <= 30% del espaciado
+    // Un pentagrama típico tiene espaciado entre 4px y 35px y variación <= 30% del espaciado.
+    // Tolerar 1px de cuantización entera entre picos para que pentagramas nítidos alcancen 100% de confianza.
     if (avgSpacing >= 4 && avgSpacing <= 35 && maxDiff <= Math.max(2.5, avgSpacing * 0.3)) {
+      const effectiveDiff = Math.max(0, maxDiff - 1.0)
       staves.push({
         topY: p0,
         bottomY: p4,
         lineSpacing: avgSpacing,
-        confidence: Math.max(0.6, 1.0 - maxDiff / avgSpacing),
+        confidence: Math.max(0.6, Math.min(1.0, 1.0 - effectiveDiff / avgSpacing)),
       })
       i += 5 // Avanzar al siguiente grupo
     } else {
@@ -178,49 +180,173 @@ export function detectGrandStaffBrace(
 }
 
 /**
- * Detecta barras de compás dentro de un sistema usando Proyección Vertical (VPP)
+ * Detecta los límites horizontales reales [startX, endX] de un pentagrama escaneando sus 5 líneas.
+ */
+function detectStaffHorizontalBounds(
+  gray: Uint8Array,
+  width: number,
+  height: number,
+  staff: StaffLineGroup
+): { startX: number; endX: number } {
+  const DARK_THRESHOLD = 190
+  const fallbackStart = Math.floor(width * 0.04)
+  const fallbackEnd = Math.floor(width * 0.96)
+  const lineYs: number[] = []
+  for (let l = 0; l < 5; l++) {
+    const y = Math.round(staff.topY + l * staff.lineSpacing)
+    if (y >= 0 && y < height) lineYs.push(y)
+  }
+  if (lineYs.length < 3) return { startX: fallbackStart, endX: fallbackEnd }
+
+  const minLinesHit = Math.max(3, Math.ceil(lineYs.length * 0.6))
+  const colHasStaff = (x: number): boolean => {
+    let hits = 0
+    for (const y of lineYs) {
+      const yMin = Math.max(0, y - 1)
+      const yMax = Math.min(height - 1, y + 1)
+      let found = false
+      for (let yy = yMin; yy <= yMax; yy++) {
+        if (gray[yy * width + x] < DARK_THRESHOLD) {
+          found = true
+          break
+        }
+      }
+      if (found) hits++
+    }
+    return hits >= minLinesHit
+  }
+
+  let leftX = -1
+  let run = 0
+  for (let x = 0; x < width; x++) {
+    if (colHasStaff(x)) {
+      run++
+      if (run >= 8) {
+        leftX = x - run + 1
+        break
+      }
+    } else {
+      run = 0
+    }
+  }
+
+  let rightX = -1
+  run = 0
+  for (let x = width - 1; x >= 0; x--) {
+    if (colHasStaff(x)) {
+      run++
+      if (run >= 8) {
+        rightX = x + run - 1
+        break
+      }
+    } else {
+      run = 0
+    }
+  }
+
+  if (leftX < 0 || rightX < 0 || rightX - leftX < width * 0.3) {
+    return { startX: fallbackStart, endX: fallbackEnd }
+  }
+
+  return {
+    startX: Math.max(0, leftX),
+    endX: Math.min(width - 1, rightX),
+  }
+}
+
+/**
+ * Detecta barras de compás dentro de un sistema usando Proyección Vertical (VPP).
+ * Cuando el sistema tiene múltiples pentagramas (ej. Gran Pentagrama de Piano),
+ * exige continuidad vertical en ambos pentagramas extremos para descartar plicas de notas.
  */
 export function detectBarLines(
   buf: PixelBuffer,
   staffTopY: number,
   staffBottomY: number,
   startX: number,
-  endX: number
+  endX: number,
+  secondStaff?: { topY: number; bottomY: number }
 ): number[] {
   const { width } = buf
   const gray = getGrayscale(buf)
   const staffHeight = staffBottomY - staffTopY
-  if (staffHeight <= 0) return []
+  if (staffHeight <= 0 || endX <= startX) return []
 
-  const barLines: number[] = []
-  const vpp = new Float32Array(endX - startX)
-  const DARK_THRESHOLD = 150
+  const spanWidth = endX - startX
+  const vpp = new Float32Array(spanWidth)
+  const DARK_THRESHOLD = 165
+
+  const secondHeight = secondStaff ? secondStaff.bottomY - secondStaff.topY : 0
+  const hasSecond = Boolean(secondStaff && secondHeight > 0)
 
   for (let x = startX; x < endX; x++) {
-    let darkCount = 0
+    let dark1 = 0
     for (let y = staffTopY; y <= staffBottomY; y++) {
-      if (gray[y * width + x] < DARK_THRESHOLD) {
-        darkCount++
-      }
+      if (gray[y * width + x] < DARK_THRESHOLD) dark1++
     }
-    // Proporción de la altura del pentagrama cubierta por línea vertical
-    vpp[x - startX] = darkCount / staffHeight
+    const fill1 = dark1 / (staffHeight + 1)
+
+    if (hasSecond && secondStaff) {
+      let dark2 = 0
+      for (let y = secondStaff.topY; y <= secondStaff.bottomY; y++) {
+        if (gray[y * width + x] < DARK_THRESHOLD) dark2++
+      }
+      const fill2 = dark2 / (secondHeight + 1)
+      // Para Gran Pentagrama, una barra de compás real cruza ambos pentagramas en la misma X
+      vpp[x - startX] = Math.min(fill1, fill2)
+    } else {
+      vpp[x - startX] = fill1
+    }
   }
 
-  // Detección de picos verticales continuos (> 70% de la altura del pentagrama)
-  const MIN_LINE_FILL = 0.68
-  const MIN_BAR_GAP = Math.max(20, staffHeight * 1.5) // Distancia mínima razonable entre compases
+  // Detección de picos verticales continuos y delgados (descarta plicas parciales y bloques anchos)
+  const MIN_LINE_FILL = hasSecond ? 0.80 : 0.86
+  const MIN_BAR_GAP = Math.max(24, staffHeight * 2.2, Math.floor(spanWidth * 0.08))
+  // Ignorar zona inicial de clave + armadura + compás para barras internas
+  const clefSkipPx = Math.min(Math.floor(spanWidth * 0.14), Math.round(staffHeight * 2.2))
 
+  const barLines: number[] = []
   let lastX = -MIN_BAR_GAP
-  for (let idx = 1; idx < vpp.length - 1; idx++) {
-    const fill = vpp[idx]
-    const curX = startX + idx
-
-    if (fill > MIN_LINE_FILL && fill >= vpp[idx - 1] && fill >= vpp[idx + 1]) {
-      if (curX - lastX >= MIN_BAR_GAP) {
-        barLines.push(curX)
-        lastX = curX
+  let idx = 1
+  while (idx < vpp.length - 1) {
+    if (vpp[idx] >= MIN_LINE_FILL) {
+      let runEnd = idx
+      let bestIdx = idx
+      let bestFill = vpp[idx]
+      while (runEnd + 1 < vpp.length && vpp[runEnd + 1] >= MIN_LINE_FILL) {
+        runEnd++
+        if (vpp[runEnd] > bestFill) {
+          bestFill = vpp[runEnd]
+          bestIdx = runEnd
+        }
       }
+      const strokeWidth = runEnd - idx + 1
+      const curX = startX + bestIdx
+      const isEdgeBar = bestIdx <= 6 || bestIdx >= vpp.length - 7
+
+      // Una barra de compás real es una línea vertical delgada (<= 6px, o doble barra final <= 10px)
+      if (strokeWidth <= (isEdgeBar ? 10 : 6)) {
+        // Descartar falsos picos en la zona de clave/armadura excepto la barra inicial del sistema
+        if (isEdgeBar || bestIdx >= clefSkipPx) {
+          if (curX - lastX >= MIN_BAR_GAP) {
+            barLines.push(curX)
+            lastX = curX
+          }
+        }
+      }
+      idx = runEnd + 1
+    } else {
+      idx++
+    }
+  }
+
+  // Asegurar bordes izquierdo y derecho del sistema si se detectaron barras internas
+  if (barLines.length >= 1) {
+    if (barLines[0] - startX > MIN_BAR_GAP * 0.6) {
+      barLines.unshift(startX)
+    }
+    if (endX - barLines[barLines.length - 1] > MIN_BAR_GAP * 0.6) {
+      barLines.push(endX)
     }
   }
 
@@ -308,7 +434,11 @@ export function analyzePageImage(
     const gap = cur.topY - prev.bottomY
     const thresholdGap = prev.lineSpacing * 6.5
 
-    if (gap > thresholdGap) {
+    // Mantener unidos en el mismo sistema si están cerca o unidos por llave de Gran Pentagrama `{`
+    const isConnectedGrandStaff =
+      currentSystem.length === 1 && gap <= prev.lineSpacing * 11 && detectGrandStaffBrace(buf, prev, cur)
+
+    if (gap > thresholdGap && !isConnectedGrandStaff) {
       systemsGroups.push(currentSystem)
       currentSystem = [cur]
     } else {
@@ -319,14 +449,22 @@ export function analyzePageImage(
     systemsGroups.push(currentSystem)
   }
 
-  const startX = Math.floor(width * 0.04)
-  const endX = Math.floor(width * 0.96)
+  const pageGray = getGrayscale(buf)
   let totalConfidence = 0
 
   for (let sIdx = 0; sIdx < systemsGroups.length; sIdx++) {
     const staffGroup = systemsGroups[sIdx]
     const firstStaff = staffGroup[0]
     const lastStaff = staffGroup[staffGroup.length - 1]
+
+    // Detectar límites horizontales reales de las líneas del pentagrama (evita incluir márgenes en blanco)
+    const firstBounds = detectStaffHorizontalBounds(pageGray, width, height, firstStaff)
+    const lastBounds =
+      lastStaff !== firstStaff
+        ? detectStaffHorizontalBounds(pageGray, width, height, lastStaff)
+        : firstBounds
+    const startX = Math.min(firstBounds.startX, lastBounds.startX)
+    const endX = Math.max(firstBounds.endX, lastBounds.endX)
 
     // Margen para notas por arriba y por debajo
     const marginY = Math.round(firstStaff.lineSpacing * 2.5)
@@ -353,8 +491,15 @@ export function analyzePageImage(
       }
     })
 
-    // Detectar barras de compás en el primer pentagrama del sistema
-    const barXs = detectBarLines(buf, firstStaff.topY, firstStaff.bottomY, startX, endX)
+    // Detectar barras de compás (si hay 2+ pentagramas, validar continuidad en ambos extremos)
+    const barXs = detectBarLines(
+      buf,
+      firstStaff.topY,
+      firstStaff.bottomY,
+      startX,
+      endX,
+      staffGroup.length >= 2 ? { topY: lastStaff.topY, bottomY: lastStaff.bottomY } : undefined
+    )
     const measures: DetectedMeasure[] = []
     let measureCount = defaultMeasuresPerSystem
 

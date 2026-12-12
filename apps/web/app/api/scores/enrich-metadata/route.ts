@@ -30,7 +30,7 @@ export async function POST(req: NextRequest) {
 
     const body = await req.json().catch(() => ({}))
     const images = Array.isArray(body?.images)
-      ? body.images.filter((x: unknown) => typeof x === 'string').slice(0, 2)
+      ? body.images.filter((x: unknown) => typeof x === 'string').slice(0, 3)
       : []
 
     const hints = {

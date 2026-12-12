@@ -49,7 +49,7 @@ const KEY_SIGNATURES = [
 
 const TIME_SIGNATURES = ['2/4', '3/4', '4/4', '5/4', '6/4', '6/8', '9/8', '12/8', '2/2', '3/8', '7/8']
 
-async function compressDataUrlForVision(dataUrl: string, maxWidth = 1024): Promise<string> {
+async function compressDataUrlForVision(dataUrl: string, maxWidth = 1600): Promise<string> {
   try {
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {
       const el = new Image()
@@ -68,9 +68,42 @@ async function compressDataUrlForVision(dataUrl: string, maxWidth = 1024): Promi
     ctx.fillStyle = '#ffffff'
     ctx.fillRect(0, 0, w, h)
     ctx.drawImage(img, 0, 0, w, h)
-    return canvas.toDataURL('image/jpeg', 0.8)
+    return canvas.toDataURL('image/jpeg', 0.9)
   } catch {
     return dataUrl
+  }
+}
+
+/**
+ * Recorta a alta resolución la zona de la armadura y primeros compases del primer sistema
+ * para que Vision AI cuente con exactitud cada sostenido (#) o bemol (♭).
+ */
+async function cropKeySignatureForVision(dataUrl: string): Promise<string | null> {
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image()
+      el.onload = () => resolve(el)
+      el.onerror = reject
+      el.src = dataUrl
+    })
+    const sx = 0
+    const sy = Math.round(img.height * 0.10)
+    const sw = Math.round(img.width * 0.62)
+    const sh = Math.round(img.height * 0.36)
+    if (sw < 40 || sh < 40) return null
+    const targetW = Math.max(sw, 900)
+    const scale = targetW / sw
+    const canvas = document.createElement('canvas')
+    canvas.width = Math.round(sw * scale)
+    canvas.height = Math.round(sh * scale)
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return null
+    ctx.fillStyle = '#ffffff'
+    ctx.fillRect(0, 0, canvas.width, canvas.height)
+    ctx.drawImage(img, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height)
+    return canvas.toDataURL('image/jpeg', 0.92)
+  } catch {
+    return null
   }
 }
 
@@ -418,6 +451,21 @@ export default function UploadPage({ params }: { params: Promise<{ locale: strin
       if (typeof json.measuresExtracted === 'number' && json.measuresExtracted > 0) {
         setTotalMeasures(json.measuresExtracted)
       }
+      setAnalysisResult((prev) => {
+        if (!prev) return prev
+        const nextLayout = 1.0
+        const nextMeta = Math.max(prev.confidence.metadata, 0.9)
+        const nextOverall = Math.round((nextMeta * 0.4 + nextLayout * 0.6) * 100)
+        setAutoDetectedBadge(
+          parts.length > 1
+            ? t('autoDetectedMulti', { count: parts.length, conf: nextOverall })
+            : t('autoDetectedSingle', { conf: nextOverall })
+        )
+        return {
+          ...prev,
+          confidence: { metadata: nextMeta, layout: nextLayout },
+        }
+      })
       setViewMode('digital')
     } catch (err: any) {
       setOmrPreviewError(err?.message || t('omrPreviewErrorFallback'))
@@ -446,6 +494,8 @@ export default function UploadPage({ params }: { params: Promise<{ locale: strin
       const selectedUrls: string[] = []
       if (rawImages.length > 0) {
         selectedUrls.push(await compressDataUrlForVision(rawImages[0].dataUrl))
+        const keyCrop = await cropKeySignatureForVision(rawImages[0].dataUrl)
+        if (keyCrop) selectedUrls.push(keyCrop)
         if (rawImages.length > 1) {
           selectedUrls.push(await compressDataUrlForVision(rawImages[rawImages.length - 1].dataUrl))
         }
@@ -529,6 +579,40 @@ export default function UploadPage({ params }: { params: Promise<{ locale: strin
           else if (s === 'openopus') sourcesList.push('OpenOpus')
           else sourcesList.push(s)
         }
+      }
+
+      if (filledAny) {
+        // Recalcular confianza de metadatos tras el enriquecimiento IA/Catálogo para reflejar la precisión real
+        let enrichedMetaConf = 0
+        if (m.title || opts.hints?.title) enrichedMetaConf += 0.3
+        if (m.composer || opts.hints?.composer) enrichedMetaConf += 0.25
+        if (m.keySignature || m.timeSignature) enrichedMetaConf += 0.2
+        if ((Array.isArray(m.instruments) && m.instruments.length > 0) || m.isTwoHands) enrichedMetaConf += 0.15
+        if (m.tempoBpm || m.catalogRef || m.totalMeasures) enrichedMetaConf += 0.1
+        enrichedMetaConf = Math.min(1.0, enrichedMetaConf)
+
+        setAnalysisResult((prev) => {
+          if (!prev) return prev
+          const nextMeta = Math.max(prev.confidence.metadata, enrichedMetaConf)
+          const nextLayout = prev.confidence.layout
+          const nextOverall = Math.round((nextMeta * 0.4 + nextLayout * 0.6) * 100)
+          const resolvedPartsCount =
+            Array.isArray(m.instruments) && m.instruments.length > 0
+              ? m.instruments.length
+              : prev.parts.length
+          setAutoDetectedBadge(
+            resolvedPartsCount > 1
+              ? t('autoDetectedMulti', { count: resolvedPartsCount, conf: nextOverall })
+              : t('autoDetectedSingle', { conf: nextOverall })
+          )
+          return {
+            ...prev,
+            confidence: {
+              metadata: nextMeta,
+              layout: nextLayout,
+            },
+          }
+        })
       }
 
       if (filledAny && sourcesList.length > 0) {
@@ -1847,90 +1931,92 @@ export default function UploadPage({ params }: { params: Promise<{ locale: strin
               )}
 
               {/* Score Display Area with Staves & Measure Markers */}
-              <div className="w-full h-[520px] bg-slate-950 border border-slate-800 rounded-xl relative p-4 flex flex-col justify-between select-none overflow-hidden shadow-inner">
+              <div className="w-full h-[520px] bg-slate-950 border border-slate-800 rounded-xl relative p-4 flex items-center justify-center select-none overflow-hidden shadow-inner">
                 {activePageImage && viewMode === 'uploaded' ? (
-                  <div className="relative w-full h-full flex items-center justify-center">
+                  <div className="relative inline-flex max-w-full max-h-full items-center justify-center">
                     {/* eslint-disable-next-line @next/next/no-img-element */}
                     <img
                       src={activePageImage}
                       alt={t('pageAlt', { page: currentPage })}
-                      className="max-w-full max-h-full object-contain pointer-events-none select-none"
+                      className="block max-w-full max-h-[488px] w-auto h-auto object-contain pointer-events-none select-none"
                     />
+
+                    {/* Overlaid Systems & Staves (anclados exactamente a las dimensiones renderizadas de la imagen) */}
+                    {currentSystems.map((sys) => {
+                      const targetStaff = sys.staves?.[selectedPartIndex]
+                      const highlightBox = targetStaff
+                        ? {
+                            bboxX: targetStaff.bboxX,
+                            bboxY: targetStaff.bboxY,
+                            bboxW: targetStaff.bboxW,
+                            bboxH: targetStaff.bboxH,
+                          }
+                        : {
+                            bboxX: sys.bboxX,
+                            bboxY: sys.bboxY,
+                            bboxW: sys.bboxW,
+                            bboxH: sys.bboxH,
+                          }
+
+                      return (
+                        <React.Fragment key={sys.systemOrder}>
+                          <HighlightOverlay
+                            bboxX={highlightBox.bboxX}
+                            bboxY={highlightBox.bboxY}
+                            bboxW={highlightBox.bboxW}
+                            bboxH={highlightBox.bboxH}
+                            label={`${parts[selectedPartIndex]?.name || t('systemFallbackLabel', { order: sys.systemOrder })} (${t('measureShort', { num: sys.measureStart })}-${sys.measureStart + sys.measureCount - 1})`}
+                          />
+                          {/* Indicador discreto de compases dentro del sistema */}
+                          {sys.measures && sys.measures.map((m) => (
+                            <div
+                              key={m.measureNumber}
+                              style={{
+                                left: `${m.xStart * 100}%`,
+                                top: `${(highlightBox.bboxY + highlightBox.bboxH) * 100}%`,
+                              }}
+                              className="absolute mt-0.5 px-1 py-0.5 rounded bg-slate-950/85 border border-amber-500/40 text-[9px] font-mono text-amber-300 font-bold pointer-events-none z-10"
+                            >
+                              {t('measureShort', { num: m.measureNumber })}
+                            </div>
+                          ))}
+                        </React.Fragment>
+                      )
+                    })}
                   </div>
                 ) : (
-                  <MusicScoreSheet
-                    title={title || t('scoreInProgress')}
-                    composer={composer || t('composerLabel')}
-                    timeSignature={timeSignature}
-                    tempoBpm={tempo}
-                    selectedInstrument={parts[selectedPartIndex]?.name || allInstrumentsLabel}
-                    musicXml={musicXmlContent}
-                    activeMeasure={previewMeasure}
-                    viewMode={fileType === 'musicxml' || Boolean(musicXmlContent) ? (viewMode === 'uploaded' && activePageImage ? 'facsimile' : 'digital') : 'digital'}
-                    onScoreLoaded={(info) => {
-                      if (info.totalMeasures > 0) {
-                        setOsmdVerifiedMeasures(info.totalMeasures)
-                        setTotalMeasures(info.totalMeasures)
-                      }
-                    }}
-                    labels={{
-                      facsimile: tSheet('facsimile'),
-                      digitalSvg: tSheet('digitalSvg'),
-                      activePart: tSheet('activePart'),
-                      loadingScore: tSheet('loadingScore'),
-                      prevPageAria: tSheet('prevPageAria'),
-                      nextPageAria: tSheet('nextPageAria'),
-                      pageShort: tSheet('pageShort'),
-                      showingSvg: tSheet('showingSvg'),
-                      measureWord: tSheet('measureWord'),
-                      measurePrefix: tSheet('measurePrefix'),
-                      pageWord: locale === 'en' ? 'Page' : 'Página',
-                    }}
-                  />
+                  <div className="w-full h-full flex flex-col justify-between">
+                    <MusicScoreSheet
+                      title={title || t('scoreInProgress')}
+                      composer={composer || t('composerLabel')}
+                      timeSignature={timeSignature}
+                      tempoBpm={tempo}
+                      selectedInstrument={parts[selectedPartIndex]?.name || allInstrumentsLabel}
+                      musicXml={musicXmlContent}
+                      activeMeasure={previewMeasure}
+                      viewMode={fileType === 'musicxml' || Boolean(musicXmlContent) ? (viewMode === 'uploaded' && activePageImage ? 'facsimile' : 'digital') : 'digital'}
+                      onScoreLoaded={(info) => {
+                        if (info.totalMeasures > 0) {
+                          setOsmdVerifiedMeasures(info.totalMeasures)
+                          setTotalMeasures(info.totalMeasures)
+                        }
+                      }}
+                      labels={{
+                        facsimile: tSheet('facsimile'),
+                        digitalSvg: tSheet('digitalSvg'),
+                        activePart: tSheet('activePart'),
+                        loadingScore: tSheet('loadingScore'),
+                        prevPageAria: tSheet('prevPageAria'),
+                        nextPageAria: tSheet('nextPageAria'),
+                        pageShort: tSheet('pageShort'),
+                        showingSvg: tSheet('showingSvg'),
+                        measureWord: tSheet('measureWord'),
+                        measurePrefix: tSheet('measurePrefix'),
+                        pageWord: locale === 'en' ? 'Page' : 'Página',
+                      }}
+                    />
+                  </div>
                 )}
-
-                {/* Overlaid Systems & Staves (solo en vista Facsímil; OSMD gestiona su resaltado nativo) */}
-                {activePageImage && viewMode === 'uploaded' && currentSystems.map((sys) => {
-                  const targetStaff = sys.staves?.[selectedPartIndex]
-                  const highlightBox = targetStaff
-                    ? {
-                        bboxX: targetStaff.bboxX,
-                        bboxY: targetStaff.bboxY,
-                        bboxW: targetStaff.bboxW,
-                        bboxH: targetStaff.bboxH,
-                      }
-                    : {
-                        bboxX: sys.bboxX,
-                        bboxY: sys.bboxY,
-                        bboxW: sys.bboxW,
-                        bboxH: sys.bboxH,
-                      }
-
-                  return (
-                    <React.Fragment key={sys.systemOrder}>
-                      <HighlightOverlay
-                        bboxX={highlightBox.bboxX}
-                        bboxY={highlightBox.bboxY}
-                        bboxW={highlightBox.bboxW}
-                        bboxH={highlightBox.bboxH}
-                        label={`${parts[selectedPartIndex]?.name || t('systemFallbackLabel', { order: sys.systemOrder })} (${t('measureShort', { num: sys.measureStart })}-${sys.measureStart + sys.measureCount - 1})`}
-                      />
-                      {/* Indicador discreto de compases dentro del sistema */}
-                      {sys.measures && sys.measures.map((m) => (
-                        <div
-                          key={m.measureNumber}
-                          style={{
-                            left: `${m.xStart * 100}%`,
-                            top: `${(highlightBox.bboxY + highlightBox.bboxH) * 100}%`,
-                          }}
-                          className="absolute -translate-y-full px-1 py-0.5 rounded bg-slate-950/80 border border-amber-500/40 text-[9px] font-mono text-amber-300 font-bold pointer-events-none z-10"
-                        >
-                          {t('measureShort', { num: m.measureNumber })}
-                        </div>
-                      ))}
-                    </React.Fragment>
-                  )
-                })}
               </div>
 
               <p className="text-[11px] text-slate-500 text-center w-full">

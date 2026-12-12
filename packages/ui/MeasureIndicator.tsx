@@ -36,7 +36,7 @@ export function MeasureIndicator({
         }}
         transition={{ type: 'spring', stiffness: 350, damping: 30 }}
         style={{ position: 'absolute' }}
-        className="pointer-events-none z-20 -translate-y-2 -translate-x-1"
+        className="pointer-events-none z-20 -translate-y-full -mt-1 -translate-x-1"
       >
         <span className="rounded bg-amber-400 text-slate-950 px-1.5 py-0.5 text-[10px] font-mono font-bold shadow-md shadow-amber-400/20 border border-amber-300">
           {measurePrefix}{measureNumber}
@@ -66,7 +66,8 @@ export function MeasureIndicator({
     )
   }
 
-  // default 'subtle'
+  // default 'subtle' — resaltado translúcido limpio sobre el compás activo sin badge duplicado
+  // (el encabezado de HighlightOverlay ya muestra "Instrumento — Compás X" sin tapar notas ni encimarse)
   return (
     <motion.div
       initial={false}
@@ -78,11 +79,7 @@ export function MeasureIndicator({
       }}
       transition={{ type: 'spring', stiffness: 350, damping: 30 }}
       style={{ position: 'absolute' }}
-      className="pointer-events-none z-15 box-border rounded-md border border-amber-400/50 bg-amber-400/15 shadow-[0_0_10px_rgba(251,191,36,0.2)] ring-2 ring-amber-400/10"
-    >
-      <span className="absolute top-0.5 right-1 rounded bg-slate-950/80 px-1 py-0.2 text-[9px] font-mono font-bold text-amber-300 border border-amber-500/30">
-        {measurePrefix}{measureNumber}
-      </span>
-    </motion.div>
+      className="pointer-events-none z-15 box-border rounded-md bg-amber-400/15"
+    />
   )
 }

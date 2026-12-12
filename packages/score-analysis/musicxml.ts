@@ -183,7 +183,7 @@ export function parseMusicXml(xmlContent: string): ScoreAnalysisResult {
 
   // 2. Compositor
   let composer: string | undefined
-  const creatorMatches = xmlContent.match(/<creator\b[^>]*type=["']composer["'][^>]*>([\s\S]*?)<\/creator>/i)
+  const creatorMatches = xmlContent.match(/<creator(?=\s|>)[^>]*type=["']composer["'][^>]*>([\s\S]*?)<\/creator>/i)
   if (creatorMatches) {
     composer = decodeXmlEntities(creatorMatches[1].trim())
   }
@@ -195,7 +195,7 @@ export function parseMusicXml(xmlContent: string): ScoreAnalysisResult {
 
   // Parsear bloques <part-group> y <score-part> en orden para detectar grupos unidos por llave `brace`
   const tokenRegex =
-    /<part-group\b([^>]*?)(?:>([\s\S]*?)<\/part-group>|\s*\/>)|<score-part\b([^>]*?)>([\s\S]*?)<\/score-part>/gi
+    /<part-group(?=\s|>|\/)([^>]*?)(?:>([\s\S]*?)<\/part-group>|\s*\/>)|<score-part(?=\s|>)([^>]*?)>([\s\S]*?)<\/score-part>/gi
   let tok: RegExpExecArray | null
   let inBraceGroup = false
   let braceGroupParts: Array<{ id: string; name: string; code?: string; soundInfo?: (typeof INSTRUMENT_SOUND_TO_INFO)[number] }> = []
@@ -363,7 +363,7 @@ export function parseMusicXml(xmlContent: string): ScoreAnalysisResult {
   }
 
   // Tempo: soportar tanto <sound tempo="..."/> como <metronome><per-minute>...</per-minute></metronome>
-  const soundTempo = xmlContent.match(/<sound\b[^>]*tempo=["']([0-9.]+)["']/i)
+  const soundTempo = xmlContent.match(/<sound(?=\s|>|\/)[^>]*tempo=["']([0-9.]+)["']/i)
   const perMinuteTempo = extractTag(xmlContent, 'per-minute')
   if (soundTempo) {
     const parsedTempo = Math.round(parseFloat(soundTempo[1]))
@@ -379,17 +379,17 @@ export function parseMusicXml(xmlContent: string): ScoreAnalysisResult {
 
   // Contar compases dentro de la primera parte (soportando score-partwise y score-timewise,
   // así como cualquier orden de atributos en <measure width="..." number="1"> y anacrusas number="0")
-  const isTimewise = /<score-timewise\b/i.test(xmlContent)
+  const isTimewise = /<score-timewise(?=\s|>|\/)/i.test(xmlContent)
   let partBody = xmlContent
   if (!isTimewise) {
-    const firstPartMatch = xmlContent.match(/<part\b[^>]*\bid=["'][^"']+["'][^>]*>([\s\S]*?)<\/part>/i)
+    const firstPartMatch = xmlContent.match(/<part(?=\s|>)[^>]*\bid=["'][^"']+["'][^>]*>([\s\S]*?)<\/part>/i)
     if (firstPartMatch) {
       partBody = firstPartMatch[1]
     }
   }
 
   // Detección precisa de todos los bloques <measure ...>...</measure> o <measure .../>
-  const measureBlockRegex = /<measure\b([^>]*?)(?:>([\s\S]*?)<\/measure>|\s*\/>)/gi
+  const measureBlockRegex = /<measure(?=\s|>|\/)([^>]*?)(?:>([\s\S]*?)<\/measure>|\s*\/>)/gi
   let m: RegExpExecArray | null
   let totalMeasures = 0
   let repeatStartMeasure = 1

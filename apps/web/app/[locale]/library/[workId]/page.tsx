@@ -23,8 +23,10 @@ import { createRoomForVersion } from '../../../../lib/rooms'
 import LanguageSwitcher from '../../../components/LanguageSwitcher'
 
 const KEY_SIGNATURES = [
-  'C major', 'G major', 'D major', 'A major', 'E major', 'Bb major', 'F major',
-  'A minor', 'E minor', 'B minor', 'F# minor', 'D minor', 'G minor', 'C minor',
+  'C major', 'G major', 'D major', 'A major', 'E major', 'B major', 'F# major',
+  'F major', 'Bb major', 'Eb major', 'Ab major', 'Db major',
+  'A minor', 'E minor', 'B minor', 'F# minor', 'C# minor', 'G# minor',
+  'D minor', 'G minor', 'C minor', 'F minor', 'Bb minor', 'Eb minor',
 ]
 
 const TIME_SIGNATURES = ['2/4', '3/4', '4/4', '6/8', '2/2', '3/8', '12/8']

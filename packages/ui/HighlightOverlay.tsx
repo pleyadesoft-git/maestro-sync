@@ -34,7 +34,7 @@ export function HighlightOverlay({
       }}
       transition={{ type: 'spring', stiffness: 300, damping: 28 }}
       style={{ position: 'absolute' }}
-      className="pointer-events-none z-10 box-border rounded-lg border-2 border-amber-400 bg-amber-400/20 shadow-lg shadow-amber-400/25 ring-4 ring-amber-400/10"
+      className="pointer-events-none z-10 box-border rounded-lg bg-amber-400/20"
     >
       {label && (
         <span

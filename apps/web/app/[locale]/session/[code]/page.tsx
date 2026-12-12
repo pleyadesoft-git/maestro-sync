@@ -1061,11 +1061,11 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
           : 0
 
         let finalSystems = loadedSystems
-        // Si no hay sistemas o no cubren los compases totales o el primer sistema de la pág 1 empieza anómalamente abajo (> 0.40)
+        // Solo usar cuadrícula de respaldo si no hay sistemas guardados en BD o si solo quedó un único pentagrama anómalo (> 0.40).
+        // Nunca descartar las coordenadas reales de score_systems solo porque total_measures difiera del conteo detectado.
         if (
           finalSystems.length === 0 ||
-          (maxMeasures && maxLoadedMeasure < maxMeasures) ||
-          (finalSystems.length > 0 && finalSystems[0].bboxY > 0.40)
+          (finalSystems.length === 1 && finalSystems[0].bboxY > 0.40)
         ) {
           const pagesCount = Math.max(1, processedPages.length || scoreRecord?.page_count || 1)
           const fallbackInst = finalSystems[0]?.instrument || selectedInstRef.current || 'Piano'
@@ -1481,10 +1481,12 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
   const handlePlay = () => {
     if (!isDirector) return
     clearCountInTimers()
+    const currentM = measureFromAnchor() ?? measureRef.current ?? currentMeasure
+    const maxM = totalMeasuresRef.current
     const targetMeasure =
-      status === 'stopped' || status === 'ended'
+      status === 'ended' && maxM && currentM >= maxM
         ? 1
-        : (measureFromAnchor() ?? currentMeasure)
+        : Math.max(1, currentM)
 
     if (!countInEnabled) {
       startPlaybackNow(targetMeasure)
@@ -1598,6 +1600,8 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
     if (!isDirectorRef.current) return
     const maxM = totalMeasuresRef.current
     const bounded = Math.max(1, maxM ? Math.min(targetMeasure, maxM) : targetMeasure)
+    measureRef.current = bounded
+    setMeasure(bounded)
     const idx = findSystemIndex(bounded, selectedInstRef.current)
     if (idx !== -1) {
       systemIndexRef.current = idx
@@ -1609,13 +1613,53 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
     }
     const holding = isHoldingFermataRef.current
     const currentStatus = statusRef.current
+    // Si estaba detenido o terminado, pasar a 'paused' en el compás elegido para que al pulsar Play arranque desde ahí
+    const nextStatus =
+      currentStatus === 'stopped' || currentStatus === 'ended' ? 'paused' : currentStatus
+    if (nextStatus !== 'playing') {
+      anchorRef.current = null
+    }
     void broadcastPlayback({
-      status: currentStatus,
+      status: nextStatus,
       tempoBpm: tempoBpmRef.current,
       currentMeasure: bounded,
-      playbackStartedAt: currentStatus === 'playing' && !holding ? new Date().toISOString() : null,
+      playbackStartedAt: nextStatus === 'playing' && !holding ? new Date().toISOString() : null,
       fermataHold: holding,
     })
+  }
+
+  const handlePageChange = (newPageNumber: number) => {
+    const maxPage = scorePages.length > 0 ? scorePages.length : 1
+    const boundedPage = Math.max(1, Math.min(maxPage, newPageNumber))
+    setActivePageNumber(boundedPage)
+
+    const targetPageObj = scorePages.find((p) => p.pageNumber === boundedPage)
+    const allSystems = scoreSystemsRef.current
+    const pageSystems = allSystems.filter(
+      (s) =>
+        s.pageNumber === boundedPage ||
+        (Boolean(targetPageObj?.id) && s.scorePageId === targetPageObj?.id)
+    )
+    if (pageSystems.length === 0) return
+
+    const matchingInst = pageSystems.filter((s) =>
+      instrumentsMatch(s.instrument, selectedInstRef.current)
+    )
+    const candidates = matchingInst.length > 0 ? matchingInst : pageSystems
+    const firstSys = [...candidates].sort((a, b) => a.measureStart - b.measureStart)[0]
+    if (!firstSys) return
+
+    if (isDirectorRef.current) {
+      handleSeek(firstSys.measureStart)
+    } else if (statusRef.current !== 'playing') {
+      const idx = allSystems.indexOf(firstSys)
+      if (idx !== -1) {
+        systemIndexRef.current = idx
+        setActiveSystemIndex(idx)
+      }
+      measureRef.current = firstSys.measureStart
+      setMeasure(firstSys.measureStart)
+    }
   }
 
   const handleManualStep = (direction: 1 | -1) => {
@@ -1696,17 +1740,14 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
         if (isDirectorRef.current && syncMode === 'manual') {
           handleManualStep(1)
         } else {
-          setActivePageNumber((prev) => {
-            const maxPage = scorePages.length > 0 ? scorePages.length : 1
-            return Math.min(maxPage, prev + 1)
-          })
+          handlePageChange(activePageNumber + 1)
         }
       } else if (e.key === 'PageUp' || e.key === 'ArrowLeft') {
         e.preventDefault()
         if (isDirectorRef.current && syncMode === 'manual') {
           handleManualStep(-1)
         } else {
-          setActivePageNumber((prev) => Math.max(1, prev - 1))
+          handlePageChange(activePageNumber - 1)
         }
       } else if (e.key === ' ' || e.code === 'Space') {
         e.preventDefault()
@@ -1731,7 +1772,7 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [syncMode, manualStepMode, scorePages.length, status, showInviteModal, showStandManager])
+  }, [syncMode, manualStepMode, scorePages.length, activePageNumber, status, showInviteModal, showStandManager])
 
   if (phase === 'loading') {
     return (
@@ -2258,7 +2299,8 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
             pages={scorePages}
             systems={scoreSystems}
             activePageNumber={activePageNumber}
-            onPageChange={setActivePageNumber}
+            onPageChange={handlePageChange}
+            onMeasureSelect={isDirector ? handleSeek : undefined}
             viewMode={scoreViewMode}
             onViewModeChange={setScoreViewMode}
             onScoreLoaded={handleOsmdScoreLoaded}

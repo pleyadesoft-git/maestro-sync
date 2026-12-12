@@ -51,14 +51,19 @@ export interface EnrichmentInput {
   }
 }
 
-const VISION_PROMPT = `You are an expert music engraver reading a sheet music image.
-The first image is page 1 of the score; if a second image is provided, it is the LAST page.
+const VISION_PROMPT = `You are an expert music engraver reading sheet music images.
+Image 1 is full page 1 of the score.
+If a zoomed close-up image of the first system's key signature and opening measures is provided, use it to count every sharp (#) or flat (b) with 100% precision.
+If a final page image is provided, use it to confirm the final cadence/chord and total measure count.
 Extract ONLY what is printed/visible. Return STRICT JSON (no markdown) with these keys:
 {
   "title": string|null,
   "composer": string|null,
   "catalogRef": string|null,        // e.g. "Op. 27 No. 2", "BWV 1007", "K. 525"
-  "keySignature": string|null,      // English, e.g. "D major", "F# minor", "Bb major". Infer from key signature accidentals + final chord if needed.
+  "accidentalType": "sharp"|"flat"|"none"|null, // type of accidentals printed in the key signature right after the clef
+  "accidentalCount": number|null,   // EXACT count (0 to 7) of sharps or flats printed in ONE staff's key signature (count carefully on treble AND bass clef to cross-check: e.g. F#-C#-G#-D# = 4 sharps)
+  "mode": "major"|"minor"|null,     // "minor" or "major", determined from the opening bass/tonic harmony AND final cadence/chord (do NOT guess from memory if the score is transposed)
+  "keySignature": string|null,      // English, e.g. "C# minor", "E major", "D major", "Bb major". Must strictly match accidentalCount + accidentalType + mode (e.g. 3 sharps = A major / F# minor; 4 sharps = E major / C# minor; 5 sharps = B major / G# minor).
   "timeSignature": string|null,     // e.g. "4/4", "3/4", "6/8". Use "4/4" for C and "2/2" for cut time.
   "tempoText": string|null,         // e.g. "Allegro moderato"
   "tempoBpm": number|null,          // from metronome mark (♩ = 120). If only a tempo word, estimate typical BPM.
@@ -118,17 +123,57 @@ function normalizeTimeSignature(raw: unknown): string | undefined {
   return m ? `${m[1]}/${m[2]}` : undefined
 }
 
+const FIFTHS_TO_KEY_MAP: Record<string, string> = {
+  '0_major': 'C major', '1_major': 'G major', '2_major': 'D major', '3_major': 'A major',
+  '4_major': 'E major', '5_major': 'B major', '6_major': 'F# major', '7_major': 'C# major',
+  '-1_major': 'F major', '-2_major': 'Bb major', '-3_major': 'Eb major', '-4_major': 'Ab major',
+  '-5_major': 'Db major', '-6_major': 'Gb major', '-7_major': 'Cb major',
+  '0_minor': 'A minor', '1_minor': 'E minor', '2_minor': 'B minor', '3_minor': 'F# minor',
+  '4_minor': 'C# minor', '5_minor': 'G# minor', '6_minor': 'D# minor', '7_minor': 'A# minor',
+  '-1_minor': 'D minor', '-2_minor': 'G minor', '-3_minor': 'C minor', '-4_minor': 'F minor',
+  '-5_minor': 'Bb minor', '-6_minor': 'Eb minor', '-7_minor': 'Ab minor',
+}
+
+function resolveKeyFromAccidentals(json: any): string | undefined {
+  const rawType = typeof json?.accidentalType === 'string' ? json.accidentalType.trim().toLowerCase() : ''
+  const rawCount = typeof json?.accidentalCount === 'number'
+    ? json.accidentalCount
+    : typeof json?.accidentalCount === 'string'
+      ? parseInt(json.accidentalCount, 10)
+      : NaN
+  if (!Number.isFinite(rawCount) || rawCount < 0 || rawCount > 7) return undefined
+
+  let fifths: number | null = null
+  if (rawCount === 0 || rawType === 'none') fifths = 0
+  else if (rawType.includes('sharp') || rawType === '#' || rawType === '♯') fifths = rawCount
+  else if (rawType.includes('flat') || rawType === 'b' || rawType === '♭') fifths = -rawCount
+  if (fifths === null) return undefined
+
+  const rawMode = typeof json?.mode === 'string' ? json.mode.trim().toLowerCase() : ''
+  const fallbackKey = normalizeKey(json?.keySignature)
+  const mode = /min|menor|moll/.test(rawMode)
+    ? 'minor'
+    : /maj|mayor|dur/.test(rawMode)
+      ? 'major'
+      : fallbackKey?.endsWith('minor')
+        ? 'minor'
+        : 'major'
+
+  return FIFTHS_TO_KEY_MAP[`${fifths}_${mode}`]
+}
+
 function sanitizeVisionOutput(json: any): EnrichedScoreMetadata {
   const str = (v: unknown) => (typeof v === 'string' && v.trim() && v.trim().toLowerCase() !== 'null' ? v.trim() : undefined)
   const num = (v: unknown, min: number, max: number) => {
     const n = typeof v === 'number' ? v : typeof v === 'string' ? parseInt(v, 10) : NaN
     return Number.isFinite(n) && n >= min && n <= max ? Math.round(n) : undefined
   }
+  const deterministicKey = resolveKeyFromAccidentals(json)
   return {
     title: str(json?.title),
     composer: str(json?.composer),
     catalogRef: str(json?.catalogRef),
-    keySignature: normalizeKey(json?.keySignature),
+    keySignature: deterministicKey || normalizeKey(json?.keySignature),
     timeSignature: normalizeTimeSignature(json?.timeSignature),
     tempoText: str(json?.tempoText),
     tempoBpm: num(json?.tempoBpm, 20, 320),

@@ -120,6 +120,43 @@ describe('MusicXML Normalizer & Validator (OSMD-Safe)', () => {
     assert.equal((p2Match[1].match(/<measure\b/g) || []).length, 3)
   })
 
+  it('preserves <part-list>, <measure-numbering>, and hyphenated MusicXML tags without corrupting XML', () => {
+    const validXml = `<?xml version="1.0" encoding="UTF-8"?>
+    <score-partwise version="4.0">
+      <part-list>
+        <score-part id="P1">
+          <part-name>Piano</part-name>
+        </score-part>
+      </part-list>
+      <part id="P1">
+        <measure number="1">
+          <print><measure-numbering>system</measure-numbering></print>
+          <attributes>
+            <divisions>4</divisions>
+            <key><fifths>3</fifths></key>
+            <time><beats>3</beats><beat-type>4</beat-type></time>
+            <staves>2</staves>
+            <clef number="1"><sign>G</sign><line>2</line></clef>
+            <clef number="2"><sign>F</sign><line>4</line></clef>
+          </attributes>
+          <note><pitch><step>A</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><staff>1</staff></note>
+          <backup><duration>4</duration></backup>
+          <note><pitch><step>A</step><octave>2</octave></pitch><duration>4</duration><voice>2</voice><staff>2</staff></note>
+        </measure>
+      </part>
+    </score-partwise>`
+
+    const res = normalizeAndValidateMusicXml(validXml, { title: 'Hijo de la Luna', composer: 'José Mario Cano' })
+    assert.equal(res.isValid, true)
+    assert.equal(res.partsCount, 1)
+    assert.equal(res.measuresCount, 1)
+    assert.ok(res.musicXml.includes('<part-list>'))
+    assert.ok(res.musicXml.includes('</part-list>'))
+    assert.ok(res.musicXml.includes('<part id="P1">'))
+    assert.ok(!res.musicXml.includes('<part-list id='))
+    assert.ok(res.musicXml.includes('<measure-numbering>system</measure-numbering>'))
+  })
+
   it('rejects empty or non-MusicXML input cleanly', () => {
     const res1 = normalizeAndValidateMusicXml('')
     assert.equal(res1.isValid, false)

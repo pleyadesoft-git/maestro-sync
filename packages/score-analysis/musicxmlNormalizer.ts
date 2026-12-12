@@ -102,8 +102,8 @@ export function normalizeAndValidateMusicXml(
     .replace(/\s*```\s*$/i, '')
     .trim()
 
-  const isPartwise = /<score-partwise\b/i.test(xml) && /<\/score-partwise>/i.test(xml)
-  const isTimewise = /<score-timewise\b/i.test(xml) && /<\/score-timewise>/i.test(xml)
+  const isPartwise = /<score-partwise(?=\s|>|\/)/i.test(xml) && /<\/score-partwise>/i.test(xml)
+  const isTimewise = /<score-timewise(?=\s|>|\/)/i.test(xml) && /<\/score-timewise>/i.test(xml)
 
   if (!isPartwise && !isTimewise) {
     return {
@@ -127,7 +127,7 @@ export function normalizeAndValidateMusicXml(
 
   // Si es score-timewise, solo validar conteo básico y devolver limpio sin reescribir estructura
   if (isTimewise) {
-    const measureCount = (xml.match(/<measure\b/gi) || []).length
+    const measureCount = (xml.match(/<measure(?=\s|>|\/)/gi) || []).length
     const fifthsMatch = xml.match(/<fifths>(-?\d+)<\/fifths>/i)
     const beatsMatch = xml.match(/<beats>(\d+)<\/beats>/i)
     const beatTypeMatch = xml.match(/<beat-type>(\d+)<\/beat-type>/i)
@@ -135,8 +135,8 @@ export function normalizeAndValidateMusicXml(
       musicXml: xml,
       isValid: measureCount > 0,
       measuresCount: measureCount,
-      partsCount: (xml.match(/<score-part\b/gi) || []).length || 1,
-      hasPickupMeasure: /<measure\b[^>]*(?:number=["']0["']|implicit=["']yes["'])/i.test(xml),
+      partsCount: (xml.match(/<score-part(?=\s|>|\/)/gi) || []).length || 1,
+      hasPickupMeasure: /<measure(?=\s|>|\/)[^>]*(?:number=["']0["']|implicit=["']yes["'])/i.test(xml),
       detectedFifths: fifthsMatch ? parseInt(fifthsMatch[1], 10) : null,
       timeSignature: beatsMatch && beatTypeMatch ? `${beatsMatch[1]}/${beatTypeMatch[1]}` : '4/4',
       fixesApplied,
@@ -158,7 +158,7 @@ export function normalizeAndValidateMusicXml(
     }
   }
 
-  if (hints?.composer && !/<creator\b[^>]*type=["']composer["']/i.test(xml)) {
+  if (hints?.composer && !/<creator(?=\s|>|\/)[^>]*type=["']composer["']/i.test(xml)) {
     const safeComposer = escapeXml(hints.composer.trim())
     if (safeComposer) {
       if (/<identification>/i.test(xml)) {
@@ -191,7 +191,7 @@ export function normalizeAndValidateMusicXml(
   let filledEmptyMeasures = 0
   let addedMissingAttributes = false
 
-  const partRegex = /<part\b([^>]*?)>([\s\S]*?)<\/part>/gi
+  const partRegex = /<part(?=\s|>)([^>]*?)>([\s\S]*?)<\/part>/gi
   const partMatches: Array<{ fullMatch: string; attrs: string; body: string; partId: string }> = []
   let pm: RegExpExecArray | null
   while ((pm = partRegex.exec(xml)) !== null) {
@@ -232,7 +232,7 @@ export function normalizeAndValidateMusicXml(
   }
 
   const normalizedParts: NormalizedPartData[] = partMatches.map((part, pIdx) => {
-    const measureRegex = /<measure\b([^>]*?)(?:>([\s\S]*?)<\/measure>|\s*\/>)/gi
+    const measureRegex = /<measure(?=\s|>|\/)([^>]*?)(?:>([\s\S]*?)<\/measure>|\s*\/>)/gi
     const rawMeasures: Array<{ attrs: string; content: string }> = []
     let mm: RegExpExecArray | null
     while ((mm = measureRegex.exec(part.body)) !== null) {
@@ -245,7 +245,16 @@ export function normalizeAndValidateMusicXml(
     let currentDivisions = 4
     let currentBeats = fallbackTime.beats
     let currentBeatType = fallbackTime.beatType
-    let currentStaves = 1
+    // Detectar el número máximo de <staff> referenciado en toda la parte para evitar que OSMD
+    // falle en MusicSheetReader.CreateMusicSheet cuando un compás usa <staff>2</staff> sin <staves>2</staves>
+    let maxReferencedStaff = 1
+    const staffRefRegex = /<staff>(\d+)<\/staff>/gi
+    let srm: RegExpExecArray | null
+    while ((srm = staffRefRegex.exec(part.body)) !== null) {
+      const stNum = parseInt(srm[1], 10)
+      if (stNum > maxReferencedStaff && stNum <= 8) maxReferencedStaff = stNum
+    }
+    let currentStaves = maxReferencedStaff
     let pickupDetectedInPart = false
 
     const rebuiltMeasures: string[] = []
@@ -275,12 +284,39 @@ export function normalizeAndValidateMusicXml(
         attrs = ` number="${expectedNumber}"${attrs}`
       }
 
-      // Leer divisions, time y staves activos en este compás
+      // Leer divisions, time y staves activos en este compás (y corregir <divisions>0</divisions>)
+      content = content.replace(/<divisions>\s*0+\s*<\/divisions>/gi, `<divisions>${currentDivisions}</divisions>`)
       const divMatch = content.match(/<divisions>(\d+)<\/divisions>/i)
       if (divMatch) {
         const parsedDiv = parseInt(divMatch[1], 10)
         if (parsedDiv > 0) currentDivisions = parsedDiv
       }
+
+      // Corregir duraciones <= 0 en <note> (no grace), <backup> y <forward> que hacen fallar a OSMD
+      content = content.replace(
+        /<(backup|forward)>([\s\S]*?)<\/\1>/gi,
+        (block, tag, inner) => {
+          const dMatch = inner.match(/<duration>(-?\d+)<\/duration>/i)
+          if (!dMatch || parseInt(dMatch[1], 10) <= 0) {
+            return `<${tag}><duration>${currentDivisions}</duration></${tag}>`
+          }
+          return block
+        }
+      )
+      content = content.replace(
+        /<note(?=\s|>)([^>]*)>([\s\S]*?)<\/note>/gi,
+        (block, nAttrs, inner) => {
+          if (/<grace(?=\s|>|\/)/i.test(inner)) return block
+          const dMatch = inner.match(/<duration>(-?\d+)<\/duration>/i)
+          if (!dMatch) {
+            return `<note${nAttrs}>${inner}<duration>${currentDivisions}</duration></note>`
+          }
+          if (parseInt(dMatch[1], 10) <= 0) {
+            return `<note${nAttrs}>${inner.replace(/<duration>-?\d+<\/duration>/i, `<duration>${currentDivisions}</duration>`)}</note>`
+          }
+          return block
+        }
+      )
 
       const beatsMatch = content.match(/<beats>(\d+)<\/beats>/i)
       const beatTypeMatch = content.match(/<beat-type>(\d+)<\/beat-type>/i)
@@ -305,19 +341,24 @@ export function normalizeAndValidateMusicXml(
 
       // En el primer compás, garantizar <attributes> con <divisions>, <time> y <clef>
       if (i === 0) {
-        const hasAttributes = /<attributes\b[^>]*>[\s\S]*?<\/attributes>/i.test(content)
+        const hasAttributes = /<attributes(?=\s|>)[^>]*>[\s\S]*?<\/attributes>/i.test(content)
         const hasDiv = /<divisions>\d+<\/divisions>/i.test(content)
-        const hasTime = /<time\b[^>]*>[\s\S]*?<\/time>/i.test(content)
-        const hasClef = /<clef\b[^>]*>[\s\S]*?<\/clef>/i.test(content)
+        const hasTime = /<time(?=\s|>)[^>]*>[\s\S]*?<\/time>/i.test(content)
+        const hasClef = /<clef(?=\s|>)[^>]*>[\s\S]*?<\/clef>/i.test(content)
 
         if (!hasAttributes) {
-          const attrsBlock = `\n      <attributes>\n        <divisions>${currentDivisions}</divisions>\n        <key><fifths>0</fifths></key>\n        <time><beats>${currentBeats}</beats><beat-type>${currentBeatType}</beat-type></time>\n        <clef><sign>G</sign><line>2</line></clef>\n      </attributes>`
+          const stavesLine = currentStaves > 1 ? `\n        <staves>${currentStaves}</staves>` : ''
+          const clefLines =
+            currentStaves > 1
+              ? `\n        <clef number="1"><sign>G</sign><line>2</line></clef>\n        <clef number="2"><sign>F</sign><line>4</line></clef>`
+              : `\n        <clef><sign>G</sign><line>2</line></clef>`
+          const attrsBlock = `\n      <attributes>\n        <divisions>${currentDivisions}</divisions>\n        <key><fifths>0</fifths></key>\n        <time><beats>${currentBeats}</beats><beat-type>${currentBeatType}</beat-type></time>${stavesLine}${clefLines}\n      </attributes>`
           content = `${attrsBlock}${content}`
           addedMissingAttributes = true
         } else {
           if (!hasDiv) {
             content = content.replace(
-              /<attributes\b[^>]*>/i,
+              /<attributes(?=\s|>)[^>]*>/i,
               (match) => `${match}\n        <divisions>${currentDivisions}</divisions>`
             )
             addedMissingAttributes = true
@@ -329,11 +370,27 @@ export function normalizeAndValidateMusicXml(
             )
             addedMissingAttributes = true
           }
+          if (currentStaves > 1) {
+            const declaredStavesMatch = content.match(/<staves>(\d+)<\/staves>/i)
+            const declaredStaves = declaredStavesMatch ? parseInt(declaredStavesMatch[1], 10) : 0
+            if (declaredStaves < currentStaves) {
+              if (declaredStavesMatch) {
+                content = content.replace(/<staves>\d+<\/staves>/i, `<staves>${currentStaves}</staves>`)
+              } else {
+                content = content.replace(
+                  /<\/attributes>/i,
+                  `        <staves>${currentStaves}</staves>\n      </attributes>`
+                )
+              }
+              addedMissingAttributes = true
+            }
+          }
           if (!hasClef) {
-            content = content.replace(
-              /<\/attributes>/i,
-              `        <clef><sign>G</sign><line>2</line></clef>\n      </attributes>`
-            )
+            const clefLines =
+              currentStaves > 1
+                ? `        <clef number="1"><sign>G</sign><line>2</line></clef>\n        <clef number="2"><sign>F</sign><line>4</line></clef>`
+                : `        <clef><sign>G</sign><line>2</line></clef>`
+            content = content.replace(/<\/attributes>/i, `${clefLines}\n      </attributes>`)
             addedMissingAttributes = true
           }
         }
@@ -344,7 +401,7 @@ export function normalizeAndValidateMusicXml(
           hints?.tempoBpm &&
           hints.tempoBpm >= 20 &&
           hints.tempoBpm <= 360 &&
-          !/<sound\b[^>]*tempo=/i.test(xml)
+          !/<sound(?=\s|>|\/)[^>]*tempo=/i.test(xml)
         ) {
           content = content.replace(
             /<\/attributes>/i,
@@ -355,11 +412,11 @@ export function normalizeAndValidateMusicXml(
       }
 
       // Si el compás no tiene ningún <note>, inyectar silencio de compás completo para que OSMD nunca lo salte
-      if (!/<note\b/i.test(content)) {
+      if (!/<note(?=\s|>|\/)/i.test(content)) {
         const dur = computeFullMeasureDuration(currentDivisions, currentBeats, currentBeatType)
         const restXml = buildFullMeasureRestNotes(dur, currentStaves)
-        if (/<barline\b/i.test(content)) {
-          content = content.replace(/(<barline\b)/i, `${restXml}\n      $1`)
+        if (/<barline(?=\s|>|\/)/i.test(content)) {
+          content = content.replace(/(<barline(?=\s|>|\/))/i, `${restXml}\n      $1`)
         } else {
           content = `${content}${restXml}\n    `
         }
@@ -419,7 +476,7 @@ export function normalizeAndValidateMusicXml(
 
   // 5. Reconstruir bloques <part> dentro del documento XML
   let partIdx = 0
-  xml = xml.replace(/<part\b[^>]*>[\s\S]*?<\/part>/gi, () => {
+  xml = xml.replace(/<part(?=\s|>)[^>]*>[\s\S]*?<\/part>/gi, () => {
     const p = normalizedParts[partIdx++]
     if (!p) return ''
     return `<part${p.attrs}>\n${p.measures.join('\n')}\n  </part>`
@@ -427,7 +484,7 @@ export function normalizeAndValidateMusicXml(
 
   // 6. Garantizar <part-list> con todos los score-part declarados
   const existingScorePartIds = new Set<string>()
-  const spRegex = /<score-part\b[^>]*\bid=["']([^"']+)["']/gi
+  const spRegex = /<score-part(?=\s|>)[^>]*\bid=["']([^"']+)["']/gi
   let spm: RegExpExecArray | null
   while ((spm = spRegex.exec(xml)) !== null) {
     existingScorePartIds.add(spm[1])
@@ -446,7 +503,7 @@ export function normalizeAndValidateMusicXml(
       xml = xml.replace(/<\/part-list>/i, `${missingEntries}\n  </part-list>`)
     } else {
       xml = xml.replace(
-        /(<part\b)/i,
+        /(<part(?=\s|>))/i,
         `<part-list>\n${missingEntries}\n  </part-list>\n  $1`
       )
     }

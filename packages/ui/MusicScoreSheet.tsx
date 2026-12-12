@@ -73,6 +73,8 @@ export interface MusicScoreSheetProps {
   systems?: ScoreSystemData[]
   activePageNumber?: number
   onPageChange?: (pageNumber: number) => void
+  /** Permite al músico hacer clic/tap en cualquier compás de la hoja para mover el indicador y continuar desde ahí */
+  onMeasureSelect?: (measureNumber: number) => void
   viewMode?: 'facsimile' | 'digital'
   onViewModeChange?: (mode: 'facsimile' | 'digital') => void
   deviceLayout?: 'mobile' | 'tablet' | 'desktop'
@@ -135,6 +137,7 @@ export function MusicScoreSheet({
   systems,
   activePageNumber,
   onPageChange,
+  onMeasureSelect,
   viewMode: propViewMode,
   onViewModeChange,
   deviceLayout = 'tablet',
@@ -165,6 +168,7 @@ export function MusicScoreSheet({
   const systemElsRef = useRef<Array<HTMLDivElement | null>>([])
   const [highlightBox, setHighlightBox] = useState<NormalizedBBox | null>(null)
   const pageContainerRef = useRef<HTMLDivElement>(null)
+  const pageImgRef = useRef<HTMLImageElement>(null)
 
   const hasRealPages = Boolean(pages && pages.length > 0 && pages.some((p) => Boolean(p.imageUrl)))
   const hasMusicXml = Boolean(
@@ -198,6 +202,14 @@ export function MusicScoreSheet({
   const currentPage = pages?.find((p) => p.pageNumber === realCurrentPageNumber) ?? pages?.[0]
 
   useEffect(() => {
+    // Si la imagen ya está en caché del navegador (p. ej. al regresar a una hoja anterior), no bloquear el indicador
+    const imgEl = pageImgRef.current
+    if (imgEl && imgEl.complete && imgEl.naturalWidth > 10 && imgEl.src === (currentPage?.imageUrl || '')) {
+      setImageLoading(false)
+      setImageError(false)
+      return
+    }
+
     setImageLoading(true)
     setImageError(false)
 
@@ -243,6 +255,69 @@ export function MusicScoreSheet({
     (currentPage && activeRealSystem.scorePageId === currentPage.id)
 
   const activeSystemOnCurrentPage = isSystemOnCurrentPage ? activeRealSystem : null
+
+  // Todos los sistemas de la página actual (deduplicados por measureStart, priorizando el instrumento seleccionado)
+  // para que el músico pueda tocar/hacer clic en cualquier compás y mover el indicador ahí
+  const interactivePageMeasures = useMemo(() => {
+    if (!onMeasureSelect || !systems || systems.length === 0) return []
+    const pageSys = systems.filter((s) => {
+      if (s.pageNumber == null && !s.scorePageId) return realCurrentPageNumber === 1
+      return (
+        s.pageNumber === currentPage?.pageNumber ||
+        (Boolean(currentPage?.id) && s.scorePageId === currentPage?.id)
+      )
+    })
+    if (pageSys.length === 0) return []
+
+    const normSel = (selectedInstrument || '').trim().toLowerCase()
+    const isAll =
+      !normSel ||
+      normSel === 'todos' ||
+      normSel === 'all' ||
+      normSel.startsWith('partitura completa') ||
+      normSel.startsWith('full score')
+
+    const matchingInst = isAll
+      ? pageSys
+      : pageSys.filter((s) => (s.instrument || '').trim().toLowerCase() === normSel)
+    const source = matchingInst.length > 0 ? matchingInst : pageSys
+
+    // Evitar solapamiento si hay varias entradas para el mismo measureStart
+    const seenSystems = new Set<number>()
+    const slots: Array<{
+      measureNumber: number
+      bboxX: number
+      bboxY: number
+      bboxW: number
+      bboxH: number
+    }> = []
+
+    for (const sys of source) {
+      if (seenSystems.has(sys.measureStart)) continue
+      seenSystems.add(sys.measureStart)
+      const safeCount = Math.max(1, sys.measureCount)
+      const widthPerMeasure = sys.bboxW / safeCount
+
+      for (let i = 0; i < safeCount; i++) {
+        const mNum = sys.measureStart + i
+        const exact = sys.measures?.find((m) => m.measureNumber === mNum)
+        const x = exact && exact.xEnd > exact.xStart ? exact.xStart : sys.bboxX + i * widthPerMeasure
+        const w =
+          exact && exact.xEnd > exact.xStart
+            ? Math.max(0.02, exact.xEnd - exact.xStart)
+            : widthPerMeasure
+        slots.push({
+          measureNumber: mNum,
+          bboxX: x,
+          bboxY: sys.bboxY,
+          bboxW: w,
+          bboxH: sys.bboxH,
+        })
+      }
+    }
+
+    return slots
+  }, [onMeasureSelect, systems, currentPage?.pageNumber, currentPage?.id, realCurrentPageNumber, selectedInstrument])
 
   // Cálculo de caja del compás discreto dentro del pentagrama / sistema (prioriza barras reales si existen)
   const activeMeasureBox = useMemo(() => {
@@ -461,6 +536,7 @@ export function MusicScoreSheet({
             {/* Real score page rendering */}
             {/* eslint-disable-next-line @next/next/no-img-element */}
             <img
+              ref={pageImgRef}
               src={currentPage?.imageUrl || ''}
               alt={`${title} - ${uiLabels.pageWord} ${currentPage?.pageNumber ?? 1}`}
               onLoad={(e) => {
@@ -480,6 +556,34 @@ export function MusicScoreSheet({
                 imageLoading ? 'opacity-0' : 'opacity-100'
               )}
             />
+            {!imageLoading && onMeasureSelect && interactivePageMeasures.length > 0 && (
+              <div className="absolute inset-0 z-10">
+                {interactivePageMeasures.map((slot) => {
+                  const isSelected = activeMeasure === slot.measureNumber
+                  return (
+                    <button
+                      key={`pick-m-${slot.measureNumber}`}
+                      type="button"
+                      onClick={() => onMeasureSelect(slot.measureNumber)}
+                      title={`${uiLabels.measureWord} ${slot.measureNumber}`}
+                      aria-label={`${uiLabels.measureWord} ${slot.measureNumber}`}
+                      style={{
+                        left: `${slot.bboxX * 100}%`,
+                        top: `${slot.bboxY * 100}%`,
+                        width: `${slot.bboxW * 100}%`,
+                        height: `${slot.bboxH * 100}%`,
+                      }}
+                      className={cn(
+                        'absolute rounded transition-colors cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400',
+                        isSelected
+                          ? 'bg-transparent'
+                          : 'bg-transparent hover:bg-amber-400/15 hover:ring-1 hover:ring-amber-400/50'
+                      )}
+                    />
+                  )
+                })}
+              </div>
+            )}
             {!imageLoading && activeSystemOnCurrentPage && (
               <>
                 <HighlightOverlay

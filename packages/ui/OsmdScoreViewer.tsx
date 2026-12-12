@@ -406,6 +406,12 @@ export function OsmdScoreViewer({
       rules.AutoBeamNotes = true
       ;(rules as any).AutoGenerateMultipleRestMeasuresFromRestMeasures = false
 
+      // Silenciar console.error interno de OSMD (ej. MusicSheetReader.CreateMusicSheet {})
+      // para manejar errores de MusicXML de forma controlada en la UI sin disparar overlays de Next.js
+      if (typeof (osmd as any).setLogLevel === 'function') {
+        ;(osmd as any).setLogLevel('silent')
+      }
+
       // Habilitar transposición nativa de OSMD
       osmd.TransposeCalculator = new TransposeCalculator()
 
@@ -420,11 +426,29 @@ export function OsmdScoreViewer({
 
     async function loadScore() {
       try {
-        await osmd.load(effectiveXmlSource!.content)
+        const sourceContent = effectiveXmlSource!.content
+
+        // Validar XML bien formado antes de pasarlo a OSMD cuando viene como string
+        if (effectiveXmlSource!.type === 'string' && typeof DOMParser !== 'undefined') {
+          const trimmed = sourceContent.trim()
+          if (!trimmed.startsWith('<')) {
+            throw new Error('El contenido recibido no es un documento MusicXML válido.')
+          }
+          const parsedDoc = new DOMParser().parseFromString(trimmed, 'application/xml')
+          const parserErr = parsedDoc.querySelector('parsererror')
+          if (parserErr) {
+            throw new Error('El documento MusicXML contiene errores de sintaxis XML.')
+          }
+        }
+
+        await osmd.load(sourceContent)
 
         if (cancelled) return
 
         const sheet = osmd.Sheet
+        if (!sheet || !sheet.SourceMeasures || sheet.SourceMeasures.length === 0) {
+          throw new Error('OpenSheetMusicDisplay no pudo construir la partitura desde el MusicXML generado.')
+        }
         const instruments = sheet?.Instruments?.map((inst) => ({
           id: String(inst.Id || inst.IdString || ''),
           name: inst.Name || 'Instrumento',
@@ -597,7 +621,7 @@ export function OsmdScoreViewer({
         setIsLoading(false)
       } catch (err: any) {
         if (cancelled) return
-        console.error('[OsmdScoreViewer] Error cargando partitura:', err)
+        console.warn('[OsmdScoreViewer] No se pudo renderizar el MusicXML:', err?.message || err)
         setError(err?.message || uiLabels.error)
         setIsLoading(false)
         onError?.(err)

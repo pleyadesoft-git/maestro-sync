@@ -254,7 +254,19 @@ export function analyzeScore(input: AnalyzeScoreInput): ScoreAnalysisResult {
   const totalMeasuresCalculated = Math.max(1, nextMeasure - 1)
   const warnings: string[] = []
 
-  if (textMeta.confidence < 0.5) {
+  // Acreditar instrumentación detectada visualmente (ej. llave de Gran Pentagrama) en la confianza de metadatos
+  const hasSpecificDetectedPart = parts.some(
+    (p) => p.instrumentCode || (p.name && p.name !== 'Todos' && !p.name.startsWith('Instrumento '))
+  )
+  let metadataConfidence = textMeta.confidence
+  if (hasSpecificDetectedPart && textMeta.detectedInstrumentNames.length === 0) {
+    metadataConfidence = Math.min(1.0, metadataConfidence + 0.2)
+  }
+  if (textMeta.title && textMeta.composer && hasSpecificDetectedPart && metadataConfidence >= 0.9) {
+    metadataConfidence = 1.0
+  }
+
+  if (metadataConfidence < 0.5) {
     warnings.push('Verifica el título y compositor detectados.')
   }
   if (avgLayoutConfidence < 0.6) {
@@ -275,7 +287,7 @@ export function analyzeScore(input: AnalyzeScoreInput): ScoreAnalysisResult {
     playbackMap: [],
     isMultiInstrumental,
     confidence: {
-      metadata: textMeta.confidence,
+      metadata: metadataConfidence,
       layout: avgLayoutConfidence,
     },
     source: 'auto',
