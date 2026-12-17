@@ -28,6 +28,8 @@ export interface OsmdInstrumentCue {
 export interface OsmdLoadedScoreInfo {
   title?: string
   composer?: string
+  /** Tonalidad original detectada en el MusicXML (antes de cualquier transposición), p. ej. 'C minor' */
+  keySignature?: string
   instruments: Array<{ id: string; name: string }>
   totalMeasures: number
   /** Mapa por nombre de instrumento: array booleano de longitud totalMeasures donde true = compás solo de silencio */
@@ -597,9 +599,68 @@ export function OsmdScoreViewer({
           }
         }
 
+        // Detectar tonalidad original desde la primera instrucción de armadura (antes de transponer)
+        let parsedKeySignature: string | undefined
+        try {
+          const firstEntries = (sourceMeasures[0] as any)?.FirstInstructionsStaffEntries ?? []
+          let keyInst: any = null
+          for (const entry of firstEntries) {
+            const instructions = entry?.Instructions ?? []
+            for (const inst of instructions) {
+              if (inst && typeof inst.Key === 'number' && typeof inst.Mode === 'number') {
+                keyInst = inst
+                break
+              }
+            }
+            if (keyInst) break
+          }
+          if (keyInst) {
+            const fifths = Number(keyInst.Key)
+            const isMinor = Number(keyInst.Mode) === 1
+            const FIFTHS_MAJOR: Record<number, string> = {
+              [-7]: 'Cb major',
+              [-6]: 'Gb major',
+              [-5]: 'Db major',
+              [-4]: 'Ab major',
+              [-3]: 'Eb major',
+              [-2]: 'Bb major',
+              [-1]: 'F major',
+              0: 'C major',
+              1: 'G major',
+              2: 'D major',
+              3: 'A major',
+              4: 'E major',
+              5: 'B major',
+              6: 'F# major',
+              7: 'C# major',
+            }
+            const FIFTHS_MINOR: Record<number, string> = {
+              [-7]: 'Ab minor',
+              [-6]: 'Eb minor',
+              [-5]: 'Bb minor',
+              [-4]: 'F minor',
+              [-3]: 'C minor',
+              [-2]: 'G minor',
+              [-1]: 'D minor',
+              0: 'A minor',
+              1: 'E minor',
+              2: 'B minor',
+              3: 'F# minor',
+              4: 'C# minor',
+              5: 'G# minor',
+              6: 'D# minor',
+              7: 'A# minor',
+            }
+            parsedKeySignature = isMinor ? FIFTHS_MINOR[fifths] : FIFTHS_MAJOR[fifths]
+          }
+        } catch {
+          // Si OSMD no expone KeyInstruction en este archivo, mantener undefined
+        }
+
         const info: OsmdLoadedScoreInfo = {
           title: parsedTitle,
           composer: parsedComposer,
+          keySignature: parsedKeySignature,
           instruments,
           totalMeasures: parsedMeasures,
           restMapByInstrument,

@@ -21,6 +21,7 @@ import {
   loadCachedSessionScore,
 } from '@/lib/offlineScoreCache'
 import { useStandConnection } from '@/lib/useStandConnection'
+import { getTransposedKeyDisplay } from '@/lib/musicalKey'
 import LanguageSwitcher from '../../../components/LanguageSwitcher'
 import DirectorTapTempo from '../../../components/session/DirectorTapTempo'
 import RehearsalMarksBar from '../../../components/session/RehearsalMarksBar'
@@ -232,6 +233,7 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
   const [showCues, setShowCues] = useState(true)
   const [scoreDisplayMode, setScoreDisplayMode] = useState<'part' | 'full_score'>('part')
   const [transposeSemitones, setTransposeSemitones] = useState(0)
+  const [detectedKeySignature, setDetectedKeySignature] = useState<string | null>(null)
   const [countInEnabled, setCountInEnabled] = useState(false)
   const [countInState, setCountInState] = useState<{ beat: number; totalBeats: number } | null>(null)
   const [channelStatus, setChannelStatus] = useState<string | null>(null)
@@ -360,6 +362,9 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
       setTotalMeasures(info.totalMeasures)
       totalMeasuresRef.current = info.totalMeasures
     }
+    if (info.keySignature) {
+      setDetectedKeySignature(info.keySignature)
+    }
     if (info.restMapByInstrument) {
       setRestMapByInstrument(info.restMapByInstrument)
     }
@@ -403,6 +408,18 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
       }
     }
   }, [])
+
+  const originalKeyRaw = sessionInfo?.keySignature || detectedKeySignature
+  const transposedKeyDisplay = useMemo(
+    () =>
+      getTransposedKeyDisplay(
+        originalKeyRaw,
+        transposeSemitones,
+        locale === 'en' ? 'en' : 'es'
+      ),
+    [originalKeyRaw, transposeSemitones, locale]
+  )
+  const originalKeyLabel = transposedKeyDisplay?.originalLabel || originalKeyRaw || null
 
   // Calcular aviso de "Próxima entrada" + Guía musical ("Cue") del instrumento líder cuando un músico está en silencio
   const entranceCue = useMemo(() => {
@@ -660,7 +677,7 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
     document.addEventListener('visibilitychange', handleVis)
     return () => {
       document.removeEventListener('visibilitychange', handleVis)
-      if (wakeLock) wakeLock.release().catch(() => {})
+      if (wakeLock) wakeLock.release().catch(() => { })
     }
   }, [])
 
@@ -986,13 +1003,13 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
                 : 'Piano'
               const sysMeasures = Array.isArray(sys.score_measures)
                 ? sys.score_measures
-                    .map((m: any) => ({
-                      measureNumber: Number(m.measure_number),
-                      xStart: Number(m.x_start),
-                      xEnd: Number(m.x_end),
-                    }))
-                    .filter((m: any) => Number.isFinite(m.measureNumber) && m.xEnd > m.xStart)
-                    .sort((a: any, b: any) => a.measureNumber - b.measureNumber)
+                  .map((m: any) => ({
+                    measureNumber: Number(m.measure_number),
+                    xStart: Number(m.x_start),
+                    xEnd: Number(m.x_end),
+                  }))
+                  .filter((m: any) => Number.isFinite(m.measureNumber) && m.xEnd > m.xStart)
+                  .sort((a: any, b: any) => a.measureNumber - b.measureNumber)
                 : undefined
               loadedSystems.push({
                 id: sys.id,
@@ -1822,53 +1839,7 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
     >
       {/* Top Stand Navbar — oculto durante la reproducción para maximizar viewport */}
       {!isPlayingFocusMode && (
-      <header className="h-14 sm:h-16 shrink-0 border-b border-slate-800 bg-slate-900/90 backdrop-blur-md px-3 sm:px-6 flex items-center justify-between z-20">
-        <div className="flex items-center gap-4">
-          <Link
-            href={`/${locale}/library`}
-            className="p-2 rounded-xl text-slate-400 hover:text-amber-400 hover:bg-slate-800 transition-colors"
-          >
-            <ChevronLeft className="w-5 h-5" />
-          </Link>
-          <div>
-            <div className="flex items-center gap-2">
-              <span className="font-bold text-slate-100 text-lg tracking-tight truncate max-w-[40vw]">
-                {sessionInfo?.title || t('scoreFallbackTitle')}
-              </span>
-              <span className="px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-400 text-xs font-mono font-bold border border-amber-500/30">
-                {t('roomBadge', { code: code.toUpperCase() })}
-              </span>
-              <button
-                type="button"
-                onClick={() => setShowInviteModal(true)}
-                aria-label={t('inviteQrAria')}
-                title={t('inviteQrTitle')}
-                className="h-8 px-2.5 rounded-full bg-slate-800 hover:bg-slate-700 border border-slate-700 hover:border-amber-500/50 text-amber-300 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer touch-manipulation"
-              >
-                <QrCodeIcon className="w-3.5 h-3.5 text-amber-400 shrink-0" aria-hidden="true" />
-                <span className="hidden sm:inline">{t('inviteQrBtn')}</span>
-              </button>
-              {isDirector && (
-                <span className="px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 text-xs font-semibold border border-slate-700">
-                  {t('directorBadge')}
-                </span>
-              )}
-            </div>
-            <p className="text-xs text-slate-400 truncate">
-              {[
-                sessionInfo?.composer,
-                sessionInfo?.subtitle,
-                sessionInfo?.keySignature,
-                timeSignature,
-              ]
-                .filter(Boolean)
-                .join(' • ') || t('syncSessionFallback')}
-            </p>
-          </div>
-        </div>
-
-        {/* Top Navbar Actions & Options */}
-        <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+        <header className="shrink-0 border-b border-slate-800 bg-slate-900/95 backdrop-blur-md px-3 sm:px-5 py-2 flex flex-col gap-2 z-20">
           {/* Notification Toast */}
           {notification && (
             <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 bg-amber-500 text-slate-950 font-bold px-4 py-2 rounded-xl shadow-2xl flex items-center gap-2 border border-amber-300 text-xs animate-in fade-in slide-in-from-top-2 duration-200">
@@ -1877,310 +1848,398 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
             </div>
           )}
 
-          {/* Device Layout Selector (Punto 8) */}
-          <div className="hidden md:flex items-center gap-0.5 bg-slate-950 p-1 rounded-xl border border-slate-800 text-xs">
-            <button
-              type="button"
-              onClick={() => setDeviceLayout('mobile')}
-              title={t('mobileModeTitle')}
-              className={`p-1.5 rounded-lg transition-colors flex items-center gap-1 ${
-                deviceLayout === 'mobile'
-                  ? 'bg-amber-500 text-slate-950 font-bold'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              <Smartphone className="w-3.5 h-3.5" />
-              <span className="text-[11px]">{t('mobileModeLabel')}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setDeviceLayout('tablet')}
-              title={t('tabletModeTitle')}
-              className={`p-1.5 rounded-lg transition-colors flex items-center gap-1 ${
-                deviceLayout === 'tablet'
-                  ? 'bg-amber-500 text-slate-950 font-bold'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              <Tablet className="w-3.5 h-3.5" />
-              <span className="text-[11px]">{t('tabletModeLabel')}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setDeviceLayout('desktop')}
-              title={t('desktopModeTitle')}
-              className={`p-1.5 rounded-lg transition-colors flex items-center gap-1 ${
-                deviceLayout === 'desktop'
-                  ? 'bg-amber-500 text-slate-950 font-bold'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              <Monitor className="w-3.5 h-3.5" />
-              <span className="text-[11px]">{t('desktopModeLabel')}</span>
-            </button>
-          </div>
-
-          {/* Controles nativos de OSMD: Transposición por atril (±12 st) y Guías/Cues */}
-          {Boolean(musicXmlUrl || musicXmlText) && (scoreViewMode === 'digital' || scorePages.length === 0) && (
-            <div className="hidden lg:flex items-center gap-1.5">
-              <div
-                className="flex items-center gap-1 bg-slate-950 px-1.5 py-1 rounded-xl border border-slate-800 text-xs"
-                title={t('transposeTooltip')}
+          {/* Fila 1: Identidad de la obra/sala + estado y controles principales */}
+          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 min-w-0">
+            <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1 basis-[240px]">
+              <Link
+                href={`/${locale}/library`}
+                className="p-2 rounded-xl text-slate-400 hover:text-amber-400 hover:bg-slate-800 transition-colors shrink-0"
               >
-                <span className="text-[10px] text-slate-400 px-1">{t('transposeLabel')}</span>
-                <button
-                  type="button"
-                  onClick={() => setTransposeSemitones((s) => Math.max(-12, s - 1))}
-                  aria-label={t('transposeDownAria')}
-                  className="w-6 h-6 rounded-md text-slate-400 hover:text-amber-400 hover:bg-slate-800 font-bold transition-colors cursor-pointer"
-                >
-                  -
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setTransposeSemitones(0)}
-                  title={t('transposeResetTitle')}
-                  className={`min-w-9 px-1 text-center font-mono text-[11px] font-bold rounded cursor-pointer ${
-                    transposeSemitones !== 0 ? 'text-amber-400' : 'text-slate-300'
-                  }`}
-                >
-                  {transposeSemitones > 0 ? `+${transposeSemitones}` : transposeSemitones}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setTransposeSemitones((s) => Math.min(12, s + 1))}
-                  aria-label={t('transposeUpAria')}
-                  className="w-6 h-6 rounded-md text-slate-400 hover:text-amber-400 hover:bg-slate-800 font-bold transition-colors cursor-pointer"
-                >
-                  +
-                </button>
-              </div>
-
-              {baseInstruments.length > 1 && (
-                <>
-                  {/* Selector Particella vs Partitura General (Música de Cámara / Obras Contemporáneas) */}
-                  <div
-                    role="group"
-                    aria-label={t('displayModeGroupAria')}
-                    title={t('displayModeTooltip')}
-                    className="flex items-center gap-0.5 bg-slate-950 p-0.5 rounded-xl border border-slate-800 text-[11px]"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setScoreDisplayMode('part')
-                        if (selectedInstrument === FULL_SCORE_VALUE && baseInstruments[0]) {
-                          setSelectedInst(baseInstruments[0])
-                          selectedInstRef.current = baseInstruments[0]
-                        }
-                      }}
-                      aria-pressed={scoreDisplayMode === 'part' && selectedInstrument !== FULL_SCORE_VALUE}
-                      className={`h-7 px-2 rounded-lg font-semibold transition-colors cursor-pointer ${
-                        scoreDisplayMode === 'part' && selectedInstrument !== FULL_SCORE_VALUE
-                          ? 'bg-amber-500 text-slate-950 font-bold'
-                          : 'text-slate-400 hover:text-slate-200'
-                      }`}
-                    >
-                      {t('displayModePart')}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setScoreDisplayMode('full_score')}
-                      aria-pressed={scoreDisplayMode === 'full_score' || selectedInstrument === FULL_SCORE_VALUE}
-                      className={`h-7 px-2 rounded-lg font-semibold transition-colors cursor-pointer ${
-                        scoreDisplayMode === 'full_score' || selectedInstrument === FULL_SCORE_VALUE
-                          ? 'bg-amber-500 text-slate-950 font-bold'
-                          : 'text-slate-400 hover:text-slate-200'
-                      }`}
-                    >
-                      {t('displayModeFullScore')}
-                    </button>
-                  </div>
-
+                <ChevronLeft className="w-5 h-5" />
+              </Link>
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-wrap sm:flex-nowrap">
+                  <span className="font-bold text-slate-100 text-base sm:text-lg tracking-tight truncate min-w-0">
+                    {sessionInfo?.title || t('scoreFallbackTitle')}
+                  </span>
+                  <span className="shrink-0 whitespace-nowrap px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-400 text-xs font-mono font-bold border border-amber-500/30">
+                    {t('roomBadge', { code: code.toUpperCase() })}
+                  </span>
                   <button
                     type="button"
-                    onClick={() => setShowCues((v) => !v)}
-                    aria-pressed={showCues}
-                    title={t('cuesToggleTooltip')}
-                    className={`h-8 px-2.5 rounded-xl border text-[11px] font-semibold transition-colors cursor-pointer ${
-                      showCues
-                        ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
-                        : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
-                    }`}
+                    onClick={() => setShowInviteModal(true)}
+                    aria-label={t('inviteQrAria')}
+                    title={t('inviteQrTitle')}
+                    className="shrink-0 whitespace-nowrap h-7 sm:h-8 px-2.5 rounded-full bg-slate-800 hover:bg-slate-700 border border-slate-700 hover:border-amber-500/50 text-amber-300 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer touch-manipulation"
                   >
-                    {t('cuesToggleLabel')}
+                    <QrCodeIcon className="w-3.5 h-3.5 text-amber-400 shrink-0" aria-hidden="true" />
+                    <span className="hidden sm:inline">{t('inviteQrBtn')}</span>
                   </button>
-                </>
-              )}
+                  {isDirector && (
+                    <span className="hidden sm:inline-flex shrink-0 whitespace-nowrap px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 text-xs font-semibold border border-slate-700">
+                      {t('directorBadge')}
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] sm:text-xs text-slate-400 truncate mt-0.5">
+                  {[
+                    sessionInfo?.composer,
+                    sessionInfo?.subtitle,
+                    sessionInfo?.keySignature,
+                    timeSignature,
+                  ]
+                    .filter(Boolean)
+                    .join(' • ') || t('syncSessionFallback')}
+                </p>
+              </div>
             </div>
-          )}
 
-          {/* Discrete Measure Indicator Selector (solo en modo Facsímil; OSMD usa su cursor nativo) */}
-          {!(Boolean(musicXmlUrl || musicXmlText) && (scoreViewMode === 'digital' || scorePages.length === 0)) && (
-            <div className="hidden lg:flex items-center gap-1 bg-slate-950 px-2 py-1 rounded-xl border border-slate-800 text-xs">
-              <span className="text-[10px] text-slate-400">{t('indicatorLabel')}</span>
-              <select
-                value={indicatorStyle}
-                onChange={(e) => setIndicatorStyle(e.target.value as any)}
-                aria-label={t('indicatorAria')}
-                className="bg-transparent text-amber-400 text-xs font-semibold focus:outline-none cursor-pointer"
-              >
-                <option value="subtle" className="bg-slate-900 text-slate-200">
-                  {t('indicatorSubtle')}
-                </option>
-                <option value="bar" className="bg-slate-900 text-slate-200">
-                  {t('indicatorBar')}
-                </option>
-                <option value="minimal" className="bg-slate-900 text-slate-200">
-                  {t('indicatorMinimal')}
-                </option>
-                <option value="none" className="bg-slate-900 text-slate-200">
-                  {t('indicatorNone')}
-                </option>
-              </select>
-            </div>
-          )}
-
-          {/* Botón IA OMR para convertir PDF a MusicXML / OSMD en un clic */}
-          {isDirector && !musicXmlUrl && scorePages.length > 0 && (
-            <button
-              type="button"
-              onClick={handleTranscribeToOmr}
-              disabled={isTranscribingOmr}
-              className="h-9 px-3 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-xs text-amber-300 font-semibold flex items-center gap-1.5 transition-colors shadow-sm disabled:opacity-60 disabled:cursor-wait"
-            >
-              {isTranscribingOmr ? (
-                <Loader2 className="w-3.5 h-3.5 text-amber-400 animate-spin" />
-              ) : (
-                <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+            {/* Acciones principales de sala, estado, idioma e instrumento */}
+            <div className="flex flex-wrap items-center justify-end gap-1.5 sm:gap-2 shrink-0">
+              {/* Botón IA OMR para convertir PDF a MusicXML / OSMD en un clic */}
+              {isDirector && !musicXmlUrl && scorePages.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleTranscribeToOmr}
+                  disabled={isTranscribingOmr}
+                  className="h-8 sm:h-9 px-2.5 sm:px-3 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-xs text-amber-300 font-semibold flex items-center gap-1.5 transition-colors shadow-sm disabled:opacity-60 disabled:cursor-wait whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  {isTranscribingOmr ? (
+                    <Loader2 className="w-3.5 h-3.5 text-amber-400 animate-spin shrink-0" />
+                  ) : (
+                    <Sparkles className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  )}
+                  <span className="hidden sm:inline">
+                    {isTranscribingOmr
+                      ? locale === 'en'
+                        ? 'Transcribing...'
+                        : 'Transcribiendo...'
+                      : locale === 'en'
+                        ? 'Convert to OSMD (AI)'
+                        : 'Digitalizar OSMD (IA)'}
+                  </span>
+                </button>
               )}
-              <span className="hidden sm:inline">
-                {isTranscribingOmr
-                  ? locale === 'en'
-                    ? 'Transcribing...'
-                    : 'Transcribiendo...'
-                  : locale === 'en'
-                    ? 'Convert to OSMD (AI)'
-                    : 'Digitalizar OSMD (IA)'}
-              </span>
-            </button>
-          )}
 
-          {/* Director Stand Manager Button (Punto 7) */}
-          {isDirector && (
-            <button
-              type="button"
-              onClick={() => setShowStandManager(true)}
-              className="h-9 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-amber-400 font-semibold flex items-center gap-1.5 transition-colors shadow-sm"
-            >
-              <Users className="w-3.5 h-3.5 text-amber-400" />
-              <span className="hidden sm:inline">{t('orchestraStands')}</span>
-              <span className="px-1.5 py-0.2 rounded-full bg-amber-500/20 text-amber-300 font-mono text-[10px]">
-                {connectedUsers.length}
-              </span>
-            </button>
-          )}
+              {/* Director Stand Manager Button (Punto 7) */}
+              {isDirector && (
+                <button
+                  type="button"
+                  onClick={() => setShowStandManager(true)}
+                  className="h-8 sm:h-9 px-2.5 sm:px-3 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-amber-400 font-semibold flex items-center gap-1.5 transition-colors shadow-sm whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Users className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <span className="hidden lg:inline">{t('orchestraStands')}</span>
+                  <span className="px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 font-mono text-[10px] leading-none">
+                    {connectedUsers.length}
+                  </span>
+                </button>
+              )}
 
-          {/* Status Indicator, Stand Connectivity Pill, Language Switcher & Instrument Picker */}
-          <div className="flex items-center gap-2">
-            {syncState !== 'synced' && (
-              <div
-                role="status"
-                aria-live="polite"
-                title={
-                  syncState === 'offline_local'
-                    ? t('offlineLocalTooltip')
-                    : t('reconnectingTooltip')
-                }
-                className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-semibold ${
-                  syncState === 'offline_local'
+              {syncState !== 'synced' && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  title={
+                    syncState === 'offline_local'
+                      ? t('offlineLocalTooltip')
+                      : t('reconnectingTooltip')
+                  }
+                  className={`flex items-center gap-1.5 h-8 sm:h-9 px-2.5 rounded-xl border text-xs font-semibold shrink-0 ${syncState === 'offline_local'
                     ? 'bg-rose-950/60 border-rose-500/40 text-rose-200'
                     : 'bg-amber-950/50 border-amber-500/40 text-amber-300'
-                }`}
-              >
-                {syncState === 'offline_local' ? (
-                  <WifiOff className="w-3.5 h-3.5 text-rose-400 shrink-0" aria-hidden="true" />
-                ) : (
-                  <RefreshCw className="w-3.5 h-3.5 text-amber-400 animate-spin shrink-0" aria-hidden="true" />
-                )}
-                <span className="hidden md:inline whitespace-nowrap">
-                  {syncState === 'offline_local'
-                    ? t('offlineLocalBadge')
-                    : t('reconnectingBadge')}
-                </span>
-              </div>
-            )}
+                    }`}
+                >
+                  {syncState === 'offline_local' ? (
+                    <WifiOff className="w-3.5 h-3.5 text-rose-400 shrink-0" aria-hidden="true" />
+                  ) : (
+                    <RefreshCw className="w-3.5 h-3.5 text-amber-400 animate-spin shrink-0" aria-hidden="true" />
+                  )}
+                  <span className="hidden md:inline whitespace-nowrap">
+                    {syncState === 'offline_local'
+                      ? t('offlineLocalBadge')
+                      : t('reconnectingBadge')}
+                  </span>
+                </div>
+              )}
 
-            <LanguageSwitcher compact />
-
-            <div
-              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs transition-colors ${
-                isHoldingFermata
+              <div
+                className={`flex items-center gap-1.5 h-8 sm:h-9 px-2.5 rounded-xl border text-xs transition-colors whitespace-nowrap shrink-0 ${isHoldingFermata
                   ? 'bg-amber-500/20 border-amber-400/60 text-amber-300'
                   : 'bg-slate-950 border-slate-800'
-              }`}
-            >
-              {isHoldingFermata ? (
-                <span className="text-sm leading-none text-amber-300 animate-pulse" aria-hidden="true">
-                  𝄐
-                </span>
-              ) : (
-                <Radio
-                  className={`w-3.5 h-3.5 ${status === 'playing' ? 'text-amber-400 animate-pulse' : 'text-slate-500'}`}
-                  aria-hidden="true"
-                />
-              )}
-              <span
-                className={`font-semibold hidden sm:inline ${
-                  isHoldingFermata ? 'text-amber-200' : 'text-slate-300'
-                }`}
+                  }`}
               >
-                {isHoldingFermata ? t('fermataShort') : t(`status.${status}`)}
-              </span>
+                {isHoldingFermata ? (
+                  <span className="text-sm leading-none text-amber-300 animate-pulse" aria-hidden="true">
+                    𝄐
+                  </span>
+                ) : (
+                  <Radio
+                    className={`w-3.5 h-3.5 shrink-0 ${status === 'playing' ? 'text-amber-400 animate-pulse' : 'text-slate-500'}`}
+                    aria-hidden="true"
+                  />
+                )}
+                <span
+                  className={`font-semibold hidden sm:inline ${isHoldingFermata ? 'text-amber-200' : 'text-slate-300'
+                    }`}
+                >
+                  {isHoldingFermata ? t('fermataShort') : t(`status.${status}`)}
+                </span>
+              </div>
+
+              <select
+                value={selectedInstrument}
+                onChange={(e) => handleInstrumentChange(e.target.value)}
+                aria-label={t('selectInstrumentAria')}
+                className="h-8 sm:h-9 max-w-[140px] sm:max-w-[180px] px-2.5 rounded-xl bg-slate-800 border border-slate-700 text-xs text-slate-200 focus:outline-none focus:border-amber-500 cursor-pointer shrink-0"
+              >
+                {availableInstruments.map((inst) => (
+                  <option key={inst} value={inst} className="bg-slate-900 text-slate-200">
+                    {getInstrumentOptionLabel(inst)}
+                  </option>
+                ))}
+              </select>
+
+              <LanguageSwitcher compact />
+            </div>
+          </div>
+
+          {/* Fila 2: Herramientas de atril (Transposición, Particella/Cues, Indicador y Vista de dispositivo) */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/70">
+            <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 min-w-0">
+              {/* Controles nativos de OSMD: Transposición por atril (±12 st) y Guías/Cues */}
+              {Boolean(musicXmlUrl || musicXmlText) && (scoreViewMode === 'digital' || scorePages.length === 0) && (
+                <>
+                  <div
+                    className="flex flex-wrap items-center gap-1 bg-slate-950 px-1.5 py-1 rounded-xl border border-slate-800 text-xs"
+                    title={t('transposeTooltip')}
+                  >
+                    <span className="text-[10px] text-slate-400 px-1 whitespace-nowrap">
+                      {t('transposeLabel')}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setTransposeSemitones((s) => Math.max(-12, s - 1))}
+                      aria-label={t('transposeDownAria')}
+                      className="w-6 h-6 rounded-md text-slate-400 hover:text-amber-400 hover:bg-slate-800 font-bold transition-colors cursor-pointer"
+                    >
+                      -
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTransposeSemitones(0)}
+                      title={
+                        originalKeyLabel
+                          ? t('transposeResetToOriginalTitle', { key: originalKeyLabel })
+                          : t('transposeResetTitle')
+                      }
+                      className={`min-w-8 px-1.5 py-0.5 text-center font-mono text-[11px] font-bold rounded cursor-pointer transition-colors whitespace-nowrap ${transposeSemitones !== 0
+                        ? 'text-amber-300 bg-amber-500/10'
+                        : 'text-slate-300 hover:text-slate-100'
+                        }`}
+                    >
+                      <span>
+                        {transposeSemitones > 0 ? `+${transposeSemitones}` : transposeSemitones}
+                      </span>
+                      {transposeSemitones !== 0 && transposedKeyDisplay && (
+                        <span className="ml-1 font-sans font-semibold text-amber-200">
+                          · {transposedKeyDisplay.transposedLabel}
+                        </span>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTransposeSemitones((s) => Math.min(12, s + 1))}
+                      aria-label={t('transposeUpAria')}
+                      className="w-6 h-6 rounded-md text-slate-400 hover:text-amber-400 hover:bg-slate-800 font-bold transition-colors cursor-pointer"
+                    >
+                      +
+                    </button>
+
+                    {/* Referencia siempre visible de la tonalidad original (y botón de regreso rápido cuando se transpuso) */}
+                    {originalKeyLabel ? (
+                      transposeSemitones !== 0 ? (
+                        <button
+                          type="button"
+                          onClick={() => setTransposeSemitones(0)}
+                          title={t('transposeResetToOriginalTitle', { key: originalKeyLabel })}
+                          className="ml-0.5 px-2 py-0.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-[10px] font-semibold text-amber-300 inline-flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
+                        >
+                          <span className="text-amber-400/80">{t('transposeOriginalPrefix')}</span>
+                          <span>{originalKeyLabel}</span>
+                          <span aria-hidden="true">↺</span>
+                        </button>
+                      ) : (
+                        <span
+                          title={t('transposeOriginalKeyBadgeTitle', { key: originalKeyLabel })}
+                          className="ml-0.5 pl-2 pr-1 border-l border-slate-800 text-[10px] font-medium text-slate-400 whitespace-nowrap"
+                        >
+                          {t('transposeOriginalPrefix')}{' '}
+                          <span className="text-slate-200 font-semibold">{originalKeyLabel}</span>
+                        </span>
+                      )
+                    ) : transposeSemitones !== 0 ? (
+                      <button
+                        type="button"
+                        onClick={() => setTransposeSemitones(0)}
+                        title={t('transposeResetTitle')}
+                        className="ml-0.5 px-2 py-0.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-[10px] font-semibold text-amber-300 inline-flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        <span>{t('transposeOriginalPrefix')} 0</span>
+                        <span aria-hidden="true">↺</span>
+                      </button>
+                    ) : null}
+                  </div>
+
+                  {baseInstruments.length > 1 && (
+                    <>
+                      {/* Selector Particella vs Partitura General (Música de Cámara / Obras Contemporáneas) */}
+                      <div
+                        role="group"
+                        aria-label={t('displayModeGroupAria')}
+                        title={t('displayModeTooltip')}
+                        className="flex items-center gap-0.5 bg-slate-950 p-0.5 rounded-xl border border-slate-800 text-[11px] shrink-0"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setScoreDisplayMode('part')
+                            if (selectedInstrument === FULL_SCORE_VALUE && baseInstruments[0]) {
+                              setSelectedInst(baseInstruments[0])
+                              selectedInstRef.current = baseInstruments[0]
+                            }
+                          }}
+                          aria-pressed={scoreDisplayMode === 'part' && selectedInstrument !== FULL_SCORE_VALUE}
+                          className={`h-7 px-2 rounded-lg font-semibold transition-colors cursor-pointer whitespace-nowrap ${scoreDisplayMode === 'part' && selectedInstrument !== FULL_SCORE_VALUE
+                            ? 'bg-amber-500 text-slate-950 font-bold'
+                            : 'text-slate-400 hover:text-slate-200'
+                            }`}
+                        >
+                          {t('displayModePart')}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setScoreDisplayMode('full_score')}
+                          aria-pressed={scoreDisplayMode === 'full_score' || selectedInstrument === FULL_SCORE_VALUE}
+                          className={`h-7 px-2 rounded-lg font-semibold transition-colors cursor-pointer whitespace-nowrap ${scoreDisplayMode === 'full_score' || selectedInstrument === FULL_SCORE_VALUE
+                            ? 'bg-amber-500 text-slate-950 font-bold'
+                            : 'text-slate-400 hover:text-slate-200'
+                            }`}
+                        >
+                          {t('displayModeFullScore')}
+                        </button>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => setShowCues((v) => !v)}
+                        aria-pressed={showCues}
+                        title={t('cuesToggleTooltip')}
+                        className={`h-8 px-2.5 rounded-xl border text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${showCues
+                          ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                          : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                          }`}
+                      >
+                        {t('cuesToggleLabel')}
+                      </button>
+                    </>
+                  )}
+                </>
+              )}
+
+              {/* Discrete Measure Indicator Selector (solo en modo Facsímil; OSMD usa su cursor nativo) */}
+              {!(Boolean(musicXmlUrl || musicXmlText) && (scoreViewMode === 'digital' || scorePages.length === 0)) && (
+                <div className="flex items-center gap-1 bg-slate-950 px-2 py-1 rounded-xl border border-slate-800 text-xs shrink-0">
+                  <span className="text-[10px] text-slate-400 whitespace-nowrap">{t('indicatorLabel')}</span>
+                  <select
+                    value={indicatorStyle}
+                    onChange={(e) => setIndicatorStyle(e.target.value as any)}
+                    aria-label={t('indicatorAria')}
+                    className="bg-transparent text-amber-400 text-xs font-semibold focus:outline-none cursor-pointer"
+                  >
+                    <option value="subtle" className="bg-slate-900 text-slate-200">
+                      {t('indicatorSubtle')}
+                    </option>
+                    <option value="bar" className="bg-slate-900 text-slate-200">
+                      {t('indicatorBar')}
+                    </option>
+                    <option value="minimal" className="bg-slate-900 text-slate-200">
+                      {t('indicatorMinimal')}
+                    </option>
+                    <option value="none" className="bg-slate-900 text-slate-200">
+                      {t('indicatorNone')}
+                    </option>
+                  </select>
+                </div>
+              )}
             </div>
 
-            <select
-              value={selectedInstrument}
-              onChange={(e) => handleInstrumentChange(e.target.value)}
-              aria-label={t('selectInstrumentAria')}
-              className="h-9 px-2.5 rounded-xl bg-slate-800 border border-slate-700 text-xs text-slate-200 focus:outline-none focus:border-amber-500 cursor-pointer"
-            >
-              {availableInstruments.map((inst) => (
-                <option key={inst} value={inst} className="bg-slate-900 text-slate-200">
-                  {getInstrumentOptionLabel(inst)}
-                </option>
-              ))}
-            </select>
+            {/* Device Layout Selector (Punto 8) */}
+            <div className="hidden sm:flex items-center gap-0.5 bg-slate-950 p-1 rounded-xl border border-slate-800 text-xs shrink-0 ml-auto">
+              <button
+                type="button"
+                onClick={() => setDeviceLayout('mobile')}
+                title={t('mobileModeTitle')}
+                className={`px-2 py-1 rounded-lg transition-colors flex items-center gap-1 cursor-pointer whitespace-nowrap ${deviceLayout === 'mobile'
+                  ? 'bg-amber-500 text-slate-950 font-bold'
+                  : 'text-slate-400 hover:text-slate-200'
+                  }`}
+              >
+                <Smartphone className="w-3.5 h-3.5 shrink-0" />
+                <span className="text-[11px]">{t('mobileModeLabel')}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setDeviceLayout('tablet')}
+                title={t('tabletModeTitle')}
+                className={`px-2 py-1 rounded-lg transition-colors flex items-center gap-1 cursor-pointer whitespace-nowrap ${deviceLayout === 'tablet'
+                  ? 'bg-amber-500 text-slate-950 font-bold'
+                  : 'text-slate-400 hover:text-slate-200'
+                  }`}
+              >
+                <Tablet className="w-3.5 h-3.5 shrink-0" />
+                <span className="text-[11px]">{t('tabletModeLabel')}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setDeviceLayout('desktop')}
+                title={t('desktopModeTitle')}
+                className={`px-2 py-1 rounded-lg transition-colors flex items-center gap-1 cursor-pointer whitespace-nowrap ${deviceLayout === 'desktop'
+                  ? 'bg-amber-500 text-slate-950 font-bold'
+                  : 'text-slate-400 hover:text-slate-200'
+                  }`}
+              >
+                <Monitor className="w-3.5 h-3.5 shrink-0" />
+                <span className="text-[11px]">{t('desktopModeLabel')}</span>
+              </button>
+            </div>
           </div>
-        </div>
-      </header>
+        </header>
       )}
 
       {/* Rehearsal Marks Navigation & Sync Bar — oculto durante la reproducción */}
       {!isPlayingFocusMode && (
-      <RehearsalMarksBar
-        marks={rehearsalMarks}
-        currentMeasure={currentMeasure}
-        totalMeasures={totalMeasures}
-        isDirector={isDirector}
-        locale={locale}
-        onJumpToMeasure={handleSeek}
-        onUpdateMarks={handleUpdateRehearsalMarks}
-      />
+        <RehearsalMarksBar
+          marks={rehearsalMarks}
+          currentMeasure={currentMeasure}
+          totalMeasures={totalMeasures}
+          isDirector={isDirector}
+          locale={locale}
+          onJumpToMeasure={handleSeek}
+          onUpdateMarks={handleUpdateRehearsalMarks}
+        />
       )}
 
       {/* Main Music Sheet Stand View — maximizado a 100% del viewport durante Play */}
       <div
-        className={`flex-1 relative min-h-0 bg-slate-950 flex items-center justify-center overflow-hidden ${
-          isPlayingFocusMode ? 'p-0' : 'p-2 sm:p-4'
-        }`}
+        className={`flex-1 relative min-h-0 bg-slate-950 flex items-center justify-center overflow-hidden ${isPlayingFocusMode ? 'p-0' : 'p-2 sm:p-4'
+          }`}
       >
         <div
-          className={`w-full h-full relative flex flex-col overflow-hidden ${
-            isPlayingFocusMode
-              ? 'max-w-none bg-slate-950 border-0 rounded-none p-0 sm:p-1 shadow-none'
-              : 'max-w-4xl bg-slate-900/90 border border-slate-800 rounded-2xl p-2 sm:p-4 shadow-2xl'
-          }`}
+          className={`w-full h-full relative flex flex-col overflow-hidden ${isPlayingFocusMode
+            ? 'max-w-none bg-slate-950 border-0 rounded-none p-0 sm:p-1 shadow-none'
+            : 'max-w-4xl bg-slate-900/90 border border-slate-800 rounded-2xl p-2 sm:p-4 shadow-2xl'
+            }`}
         >
           {/* Indicador escénico de Calderón / Fermata (visible en todos los atriles sin ocultar el highlight) */}
           {isHoldingFermata && (
@@ -2218,13 +2277,12 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
                   {Array.from({ length: countInState.totalBeats }, (_, i) => (
                     <span
                       key={i}
-                      className={`w-3 h-3 rounded-full transition-all ${
-                        i + 1 === countInState.beat
-                          ? 'bg-amber-400 scale-125 shadow-md shadow-amber-400/50'
-                          : i + 1 < countInState.beat
-                            ? 'bg-amber-500/40'
-                            : 'bg-slate-700'
-                      }`}
+                      className={`w-3 h-3 rounded-full transition-all ${i + 1 === countInState.beat
+                        ? 'bg-amber-400 scale-125 shadow-md shadow-amber-400/50'
+                        : i + 1 < countInState.beat
+                          ? 'bg-amber-500/40'
+                          : 'bg-slate-700'
+                        }`}
                     />
                   ))}
                 </div>
@@ -2237,19 +2295,17 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
             <div
               role="status"
               aria-live="polite"
-              className={`pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-20 flex flex-col items-center gap-1 rounded-2xl border px-4 py-1.5 shadow-xl backdrop-blur-md text-xs transition-colors max-w-[92%] ${
-                entranceCue.type === 'countdown' && entranceCue.measuresUntil <= 2
-                  ? 'border-amber-400/85 bg-amber-500/20 text-amber-100 shadow-amber-500/25'
-                  : 'border-slate-700/80 bg-slate-950/88 text-slate-300'
-              }`}
+              className={`pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-20 flex flex-col items-center gap-1 rounded-2xl border px-4 py-1.5 shadow-xl backdrop-blur-md text-xs transition-colors max-w-[92%] ${entranceCue.type === 'countdown' && entranceCue.measuresUntil <= 2
+                ? 'border-amber-400/85 bg-amber-500/20 text-amber-100 shadow-amber-500/25'
+                : 'border-slate-700/80 bg-slate-950/88 text-slate-300'
+                }`}
             >
               <div className="flex items-center gap-2 font-bold">
                 <Music
-                  className={`w-3.5 h-3.5 shrink-0 ${
-                    entranceCue.type === 'countdown' && entranceCue.measuresUntil <= 2
-                      ? 'text-amber-400 animate-pulse'
-                      : 'text-slate-400'
-                  }`}
+                  className={`w-3.5 h-3.5 shrink-0 ${entranceCue.type === 'countdown' && entranceCue.measuresUntil <= 2
+                    ? 'text-amber-400 animate-pulse'
+                    : 'text-slate-400'
+                    }`}
                   aria-hidden="true"
                 />
                 <span className="whitespace-nowrap">
@@ -2330,26 +2386,26 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
             highlightLabel={
               activeSystem
                 ? t('highlightMeasure', {
-                    instrument: getInstrumentOptionLabel(selectedInstrument),
-                    measure: currentMeasure,
-                  })
+                  instrument: getInstrumentOptionLabel(selectedInstrument),
+                  measure: currentMeasure,
+                })
                 : undefined
             }
           />
 
           {/* Measure Progress Footer Badge — oculto durante Play */}
           {!isPlayingFocusMode && (
-          <div className="absolute bottom-3 right-3 sm:bottom-4 sm:right-6 z-10 bg-slate-950/80 backdrop-blur-md px-3 sm:px-4 py-1.5 sm:py-2 rounded-xl border border-slate-800 flex items-center gap-2 sm:gap-3 shadow-xl">
-            <span className="text-[10px] sm:text-xs text-slate-400 uppercase tracking-wider font-semibold">
-              {t('measureLabel')}
-            </span>
-            <span className="font-mono text-lg sm:text-xl font-bold text-amber-400">
-              {currentMeasure}
-              {totalMeasures ? (
-                <span className="text-xs font-normal text-slate-500"> / {totalMeasures}</span>
-              ) : null}
-            </span>
-          </div>
+            <div className="absolute bottom-3 right-3 sm:bottom-4 sm:right-6 z-10 bg-slate-950/80 backdrop-blur-md px-3 sm:px-4 py-1.5 sm:py-2 rounded-xl border border-slate-800 flex items-center gap-2 sm:gap-3 shadow-xl">
+              <span className="text-[10px] sm:text-xs text-slate-400 uppercase tracking-wider font-semibold">
+                {t('measureLabel')}
+              </span>
+              <span className="font-mono text-lg sm:text-xl font-bold text-amber-400">
+                {currentMeasure}
+                {totalMeasures ? (
+                  <span className="text-xs font-normal text-slate-500"> / {totalMeasures}</span>
+                ) : null}
+              </span>
+            </div>
           )}
         </div>
 
@@ -2369,206 +2425,117 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
 
       {/* Bottom Control Toolbar — oculto durante la reproducción */}
       {!isPlayingFocusMode && (
-      <footer className="min-h-16 sm:min-h-20 shrink-0 border-t border-slate-800 bg-slate-900/95 backdrop-blur-md px-3 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2 sm:gap-3 z-20">
-        {/* Sync Mode Toggle for Director */}
-        <div className="flex items-center gap-2">
-          {isDirector ? (
-            <div className="flex items-center gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 text-xs">
-              <button
-                type="button"
-                onClick={() => setSyncMode('metronome')}
-                className={`min-h-10 px-2.5 py-1 rounded-lg transition-colors flex items-center gap-1 font-semibold cursor-pointer touch-manipulation ${
-                  syncMode === 'metronome'
+        <footer className="min-h-16 sm:min-h-20 shrink-0 border-t border-slate-800 bg-slate-900/95 backdrop-blur-md px-3 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2 sm:gap-3 z-20">
+          {/* Sync Mode Toggle for Director */}
+          <div className="flex items-center gap-2">
+            {isDirector ? (
+              <div className="flex items-center gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setSyncMode('metronome')}
+                  className={`min-h-10 px-2.5 py-1 rounded-lg transition-colors flex items-center gap-1 font-semibold cursor-pointer touch-manipulation ${syncMode === 'metronome'
                     ? 'bg-amber-500 text-slate-950 font-bold'
                     : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <Timer className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">{t('metronomeMode')}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setSyncMode('manual')
-                  if (status === 'playing' && !isHoldingFermata) handlePause()
-                }}
-                className={`min-h-10 px-2.5 py-1 rounded-lg transition-colors flex items-center gap-1 font-semibold cursor-pointer touch-manipulation ${
-                  syncMode === 'manual'
+                    }`}
+                >
+                  <Timer className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">{t('metronomeMode')}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSyncMode('manual')
+                    if (status === 'playing' && !isHoldingFermata) handlePause()
+                  }}
+                  className={`min-h-10 px-2.5 py-1 rounded-lg transition-colors flex items-center gap-1 font-semibold cursor-pointer touch-manipulation ${syncMode === 'manual'
                     ? 'bg-amber-500 text-slate-950 font-bold'
                     : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <HandMetal className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">{t('manualMode')}</span>
-              </button>
-            </div>
-          ) : (
-            <div className="flex items-center gap-2 text-slate-400 text-xs">
-              <Users className="w-4 h-4 text-amber-400" />
-              <span>{t('inRoomCount', { count: connectedUsers.length })}</span>
-            </div>
-          )}
-        </div>
-
-        {/* Playback Controls (Metronome vs Manual Mode) */}
-        {syncMode === 'manual' && isDirector ? (
-          <div className="flex flex-wrap items-center gap-2 sm:gap-2.5">
-            {/* Selector de unidad de paso para pedales Bluetooth (Compás vs Sistema) */}
-            <div
-              role="group"
-              aria-label={t('pedalStepGroupAria')}
-              className="flex items-center gap-0.5 bg-slate-950 p-1 rounded-xl border border-slate-800 text-xs"
-            >
-              <Footprints className="w-3.5 h-3.5 text-amber-400 mx-1.5 shrink-0" aria-hidden="true" />
-              <button
-                type="button"
-                onClick={() => setManualStepMode('measure')}
-                aria-pressed={manualStepMode === 'measure'}
-                className={`min-h-9 px-2.5 rounded-lg font-semibold transition-colors cursor-pointer touch-manipulation ${
-                  manualStepMode === 'measure'
-                    ? 'bg-amber-500 text-slate-950 font-bold'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                {t('pedalStepMeasure')}
-              </button>
-              <button
-                type="button"
-                onClick={() => setManualStepMode('system')}
-                aria-pressed={manualStepMode === 'system'}
-                className={`min-h-9 px-2.5 rounded-lg font-semibold transition-colors cursor-pointer touch-manipulation ${
-                  manualStepMode === 'system'
-                    ? 'bg-amber-500 text-slate-950 font-bold'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                {t('pedalStepSystem')}
-              </button>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => handleManualStep(-1)}
-              aria-label={
-                manualStepMode === 'system' ? t('prevSystemAria') : t('prevMeasureAria')
-              }
-              className="min-h-12 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs border border-slate-700 transition-colors flex items-center gap-1 cursor-pointer touch-manipulation"
-            >
-              <ChevronLeft className="w-4 h-4" />
-              <span>
-                {manualStepMode === 'system' ? t('prevSystemBtn') : t('prevMeasureBtn')}
-              </span>
-            </button>
-
-            <div className="min-h-12 px-3 py-1 bg-amber-500/20 border border-amber-500/40 rounded-xl text-center flex flex-col justify-center">
-              <span className="text-[10px] text-amber-300 block uppercase font-mono">
-                {t('manualModeBadge')}
-              </span>
-              <span className="text-sm font-bold text-amber-400 font-mono">
-                {t('currentMeasureBadge', { measure: currentMeasure })}
-              </span>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => handleManualStep(1)}
-              aria-label={
-                manualStepMode === 'system' ? t('nextSystemAria') : t('nextMeasureAria')
-              }
-              className="min-h-12 px-4 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs shadow-lg shadow-amber-500/25 transition-all flex items-center gap-1 cursor-pointer touch-manipulation"
-            >
-              <span>
-                {manualStepMode === 'system' ? t('nextSystemBtn') : t('nextMeasureBtn')}
-              </span>
-              <ChevronLeft className="w-4 h-4 rotate-180" />
-            </button>
-
-            {/* Botón Calderón / Hold en modo manual */}
-            <button
-              type="button"
-              onClick={handleToggleFermata}
-              aria-pressed={isHoldingFermata}
-              aria-label={
-                isHoldingFermata ? t('fermataReleaseAria') : t('fermataHoldAria')
-              }
-              title={t('fermataTooltip')}
-              className={`min-h-12 px-3 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer touch-manipulation ${
-                isHoldingFermata
-                  ? 'bg-amber-500 text-slate-950 border-amber-300 ring-2 ring-amber-300/60 shadow-lg shadow-amber-500/30'
-                  : 'bg-slate-800 hover:bg-slate-700 text-amber-300 border-slate-700 hover:border-amber-500/50'
-              }`}
-            >
-              <span className="text-base leading-none" aria-hidden="true">
-                𝄐
-              </span>
-              <span className="hidden lg:inline">
-                {isHoldingFermata ? t('fermataResumeBtn') : t('fermataHoldBtn')}
-              </span>
-              <kbd
-                className={`hidden xl:inline-block px-1 py-0.2 rounded text-[10px] font-mono border ${
-                  isHoldingFermata
-                    ? 'bg-slate-950/20 border-slate-950/30 text-slate-950'
-                    : 'bg-slate-950/80 border-slate-700 text-slate-400'
-                }`}
-              >
-                H
-              </kbd>
-            </button>
-          </div>
-        ) : (
-          <div className="flex items-center gap-2 sm:gap-3">
-            <button
-              type="button"
-              onClick={() => handleSeek((measureFromAnchor() ?? currentMeasure) - 4)}
-              disabled={!isDirector}
-              aria-label={t('rewind4Aria')}
-              className="min-h-12 min-w-12 rounded-xl text-slate-400 hover:text-slate-100 hover:bg-slate-800 transition-colors flex items-center justify-center disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer touch-manipulation"
-            >
-              <Rewind className="w-5 h-5" />
-            </button>
-
-            {status === 'playing' && !isHoldingFermata ? (
-              <button
-                type="button"
-                onClick={handlePause}
-                disabled={!isDirector}
-                aria-label={t('pauseAria')}
-                className="w-12 h-12 rounded-full bg-amber-500 text-slate-950 flex items-center justify-center shadow-lg shadow-amber-500/25 hover:bg-amber-400 transition-all disabled:opacity-50 cursor-pointer touch-manipulation"
-              >
-                <Pause className="w-6 h-6 fill-current" />
-              </button>
+                    }`}
+                >
+                  <HandMetal className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">{t('manualMode')}</span>
+                </button>
+              </div>
             ) : (
+              <div className="flex items-center gap-2 text-slate-400 text-xs">
+                <Users className="w-4 h-4 text-amber-400" />
+                <span>{t('inRoomCount', { count: connectedUsers.length })}</span>
+              </div>
+            )}
+          </div>
+
+          {/* Playback Controls (Metronome vs Manual Mode) */}
+          {syncMode === 'manual' && isDirector ? (
+            <div className="flex flex-wrap items-center gap-2 sm:gap-2.5">
+              {/* Selector de unidad de paso para pedales Bluetooth (Compás vs Sistema) */}
+              <div
+                role="group"
+                aria-label={t('pedalStepGroupAria')}
+                className="flex items-center gap-0.5 bg-slate-950 p-1 rounded-xl border border-slate-800 text-xs"
+              >
+                <Footprints className="w-3.5 h-3.5 text-amber-400 mx-1.5 shrink-0" aria-hidden="true" />
+                <button
+                  type="button"
+                  onClick={() => setManualStepMode('measure')}
+                  aria-pressed={manualStepMode === 'measure'}
+                  className={`min-h-9 px-2.5 rounded-lg font-semibold transition-colors cursor-pointer touch-manipulation ${manualStepMode === 'measure'
+                    ? 'bg-amber-500 text-slate-950 font-bold'
+                    : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                >
+                  {t('pedalStepMeasure')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setManualStepMode('system')}
+                  aria-pressed={manualStepMode === 'system'}
+                  className={`min-h-9 px-2.5 rounded-lg font-semibold transition-colors cursor-pointer touch-manipulation ${manualStepMode === 'system'
+                    ? 'bg-amber-500 text-slate-950 font-bold'
+                    : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                >
+                  {t('pedalStepSystem')}
+                </button>
+              </div>
+
               <button
                 type="button"
-                onClick={handlePlay}
-                disabled={!isDirector}
-                aria-label={t('playAria')}
-                className="w-12 h-12 rounded-full bg-amber-500 text-slate-950 flex items-center justify-center shadow-lg shadow-amber-500/25 hover:bg-amber-400 transition-all disabled:opacity-50 cursor-pointer touch-manipulation"
+                onClick={() => handleManualStep(-1)}
+                aria-label={
+                  manualStepMode === 'system' ? t('prevSystemAria') : t('prevMeasureAria')
+                }
+                className="min-h-12 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs border border-slate-700 transition-colors flex items-center gap-1 cursor-pointer touch-manipulation"
               >
-                <Play className="w-6 h-6 fill-current ml-0.5" />
+                <ChevronLeft className="w-4 h-4" />
+                <span>
+                  {manualStepMode === 'system' ? t('prevSystemBtn') : t('prevMeasureBtn')}
+                </span>
               </button>
-            )}
 
-            {/* Toggle Conteo Inicial (Count-in de 1 compás antes de arrancar) */}
-            {isDirector && (
+              <div className="min-h-12 px-3 py-1 bg-amber-500/20 border border-amber-500/40 rounded-xl text-center flex flex-col justify-center">
+                <span className="text-[10px] text-amber-300 block uppercase font-mono">
+                  {t('manualModeBadge')}
+                </span>
+                <span className="text-sm font-bold text-amber-400 font-mono">
+                  {t('currentMeasureBadge', { measure: currentMeasure })}
+                </span>
+              </div>
+
               <button
                 type="button"
-                onClick={() => setCountInEnabled((v) => !v)}
-                aria-pressed={countInEnabled}
-                title={t('countInTooltip')}
-                className={`min-h-12 px-3 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer touch-manipulation ${
-                  countInEnabled
-                    ? 'bg-amber-500/20 text-amber-300 border-amber-400/60'
-                    : 'bg-slate-800/90 hover:bg-slate-700 text-slate-400 hover:text-slate-200 border-slate-700'
-                }`}
+                onClick={() => handleManualStep(1)}
+                aria-label={
+                  manualStepMode === 'system' ? t('nextSystemAria') : t('nextMeasureAria')
+                }
+                className="min-h-12 px-4 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs shadow-lg shadow-amber-500/25 transition-all flex items-center gap-1 cursor-pointer touch-manipulation"
               >
-                <span className="font-mono text-[11px]">1·2·3·4</span>
-                <span className="hidden lg:inline">{t('countInBtn')}</span>
+                <span>
+                  {manualStepMode === 'system' ? t('nextSystemBtn') : t('nextMeasureBtn')}
+                </span>
+                <ChevronLeft className="w-4 h-4 rotate-180" />
               </button>
-            )}
 
-            {/* Botón Calderón / Hold táctil (>= 48px) con atajo H para el Director */}
-            {isDirector && (
+              {/* Botón Calderón / Hold en modo manual */}
               <button
                 type="button"
                 onClick={handleToggleFermata}
@@ -2577,92 +2544,172 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
                   isHoldingFermata ? t('fermataReleaseAria') : t('fermataHoldAria')
                 }
                 title={t('fermataTooltip')}
-                className={`min-h-12 px-3.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer touch-manipulation active:scale-95 ${
-                  isHoldingFermata
-                    ? 'bg-amber-500 text-slate-950 border-amber-300 ring-2 ring-amber-300/60 shadow-lg shadow-amber-500/35'
-                    : 'bg-slate-800/90 hover:bg-slate-700 text-amber-300 border-slate-700 hover:border-amber-500/50'
-                }`}
+                className={`min-h-12 px-3 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer touch-manipulation ${isHoldingFermata
+                  ? 'bg-amber-500 text-slate-950 border-amber-300 ring-2 ring-amber-300/60 shadow-lg shadow-amber-500/30'
+                  : 'bg-slate-800 hover:bg-slate-700 text-amber-300 border-slate-700 hover:border-amber-500/50'
+                  }`}
               >
                 <span className="text-base leading-none" aria-hidden="true">
                   𝄐
                 </span>
-                <span>
+                <span className="hidden lg:inline">
                   {isHoldingFermata ? t('fermataResumeBtn') : t('fermataHoldBtn')}
                 </span>
                 <kbd
-                  className={`hidden md:inline-block px-1 py-0.2 rounded text-[10px] font-mono border ${
-                    isHoldingFermata
-                      ? 'bg-slate-950/20 border-slate-950/30 text-slate-950'
-                      : 'bg-slate-950/80 border-slate-700 text-slate-400'
-                  }`}
+                  className={`hidden xl:inline-block px-1 py-0.2 rounded text-[10px] font-mono border ${isHoldingFermata
+                    ? 'bg-slate-950/20 border-slate-950/30 text-slate-950'
+                    : 'bg-slate-950/80 border-slate-700 text-slate-400'
+                    }`}
                 >
                   H
                 </kbd>
               </button>
-            )}
+            </div>
+          ) : (
+            <div className="flex items-center gap-2 sm:gap-3">
+              <button
+                type="button"
+                onClick={() => handleSeek((measureFromAnchor() ?? currentMeasure) - 4)}
+                disabled={!isDirector}
+                aria-label={t('rewind4Aria')}
+                className="min-h-12 min-w-12 rounded-xl text-slate-400 hover:text-slate-100 hover:bg-slate-800 transition-colors flex items-center justify-center disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer touch-manipulation"
+              >
+                <Rewind className="w-5 h-5" />
+              </button>
 
-            <button
-              type="button"
-              onClick={handleStop}
-              disabled={!isDirector}
-              aria-label={t('stopAria')}
-              className="min-h-12 min-w-12 rounded-xl text-slate-400 hover:text-red-400 hover:bg-slate-800 transition-colors flex items-center justify-center disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer touch-manipulation"
-            >
-              <Square className="w-5 h-5" />
-            </button>
+              {status === 'playing' && !isHoldingFermata ? (
+                <button
+                  type="button"
+                  onClick={handlePause}
+                  disabled={!isDirector}
+                  aria-label={t('pauseAria')}
+                  className="w-12 h-12 rounded-full bg-amber-500 text-slate-950 flex items-center justify-center shadow-lg shadow-amber-500/25 hover:bg-amber-400 transition-all disabled:opacity-50 cursor-pointer touch-manipulation"
+                >
+                  <Pause className="w-6 h-6 fill-current" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handlePlay}
+                  disabled={!isDirector}
+                  aria-label={t('playAria')}
+                  className="w-12 h-12 rounded-full bg-amber-500 text-slate-950 flex items-center justify-center shadow-lg shadow-amber-500/25 hover:bg-amber-400 transition-all disabled:opacity-50 cursor-pointer touch-manipulation"
+                >
+                  <Play className="w-6 h-6 fill-current ml-0.5" />
+                </button>
+              )}
 
-            <button
-              type="button"
-              onClick={() => handleSeek((measureFromAnchor() ?? currentMeasure) + 4)}
-              disabled={!isDirector}
-              aria-label={t('forward4Aria')}
-              className="min-h-12 min-w-12 rounded-xl text-slate-400 hover:text-slate-100 hover:bg-slate-800 transition-colors flex items-center justify-center disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer touch-manipulation"
-            >
-              <FastForward className="w-5 h-5" />
-            </button>
-          </div>
-        )}
+              {/* Toggle Conteo Inicial (Count-in de 1 compás antes de arrancar) */}
+              {isDirector && (
+                <button
+                  type="button"
+                  onClick={() => setCountInEnabled((v) => !v)}
+                  aria-pressed={countInEnabled}
+                  title={t('countInTooltip')}
+                  className={`min-h-12 px-3 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer touch-manipulation ${countInEnabled
+                    ? 'bg-amber-500/20 text-amber-300 border-amber-400/60'
+                    : 'bg-slate-800/90 hover:bg-slate-700 text-slate-400 hover:text-slate-200 border-slate-700'
+                    }`}
+                >
+                  <span className="font-mono text-[11px]">1·2·3·4</span>
+                  <span className="hidden lg:inline">{t('countInBtn')}</span>
+                </button>
+              )}
 
-        {/* Live Tempo Controls + Director Tap Tempo */}
-        <div className="flex items-center gap-2">
-          {isDirector && (
-            <DirectorTapTempo
-              locale={locale}
-              currentBpm={tempoBpm}
-              disabled={!isDirector}
-              enableShortcut={!showInviteModal && !showStandManager}
-              onTempoDetected={handleTempoChange}
-            />
+              {/* Botón Calderón / Hold táctil (>= 48px) con atajo H para el Director */}
+              {isDirector && (
+                <button
+                  type="button"
+                  onClick={handleToggleFermata}
+                  aria-pressed={isHoldingFermata}
+                  aria-label={
+                    isHoldingFermata ? t('fermataReleaseAria') : t('fermataHoldAria')
+                  }
+                  title={t('fermataTooltip')}
+                  className={`min-h-12 px-3.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer touch-manipulation active:scale-95 ${isHoldingFermata
+                    ? 'bg-amber-500 text-slate-950 border-amber-300 ring-2 ring-amber-300/60 shadow-lg shadow-amber-500/35'
+                    : 'bg-slate-800/90 hover:bg-slate-700 text-amber-300 border-slate-700 hover:border-amber-500/50'
+                    }`}
+                >
+                  <span className="text-base leading-none" aria-hidden="true">
+                    𝄐
+                  </span>
+                  <span>
+                    {isHoldingFermata ? t('fermataResumeBtn') : t('fermataHoldBtn')}
+                  </span>
+                  <kbd
+                    className={`hidden md:inline-block px-1 py-0.2 rounded text-[10px] font-mono border ${isHoldingFermata
+                      ? 'bg-slate-950/20 border-slate-950/30 text-slate-950'
+                      : 'bg-slate-950/80 border-slate-700 text-slate-400'
+                      }`}
+                  >
+                    H
+                  </kbd>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={handleStop}
+                disabled={!isDirector}
+                aria-label={t('stopAria')}
+                className="min-h-12 min-w-12 rounded-xl text-slate-400 hover:text-red-400 hover:bg-slate-800 transition-colors flex items-center justify-center disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer touch-manipulation"
+              >
+                <Square className="w-5 h-5" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleSeek((measureFromAnchor() ?? currentMeasure) + 4)}
+                disabled={!isDirector}
+                aria-label={t('forward4Aria')}
+                className="min-h-12 min-w-12 rounded-xl text-slate-400 hover:text-slate-100 hover:bg-slate-800 transition-colors flex items-center justify-center disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer touch-manipulation"
+              >
+                <FastForward className="w-5 h-5" />
+              </button>
+            </div>
           )}
-          <span className="hidden xl:inline text-xs font-semibold text-slate-400 uppercase tracking-wider">
-            {t('tempoLabel')}
-          </span>
-          <div className="flex items-center gap-1 bg-slate-950 border border-slate-800 rounded-xl p-1 min-h-12">
-            <button
-              type="button"
-              onClick={() => handleTempoChange(Math.max(30, tempoBpm - 5))}
-              disabled={!isDirector}
-              aria-label={t('decreaseTempoAria')}
-              className="w-9 h-9 rounded-lg text-slate-400 hover:text-amber-400 hover:bg-slate-900 transition-colors font-bold disabled:opacity-50 cursor-pointer touch-manipulation"
-            >
-              -
-            </button>
-            <span className="w-10 sm:w-12 text-center font-mono text-xs sm:text-sm font-bold text-amber-400">
-              {tempoBpm}
+
+          {/* Live Tempo Controls + Director Tap Tempo */}
+          <div className="flex items-center gap-2">
+            {isDirector && (
+              <DirectorTapTempo
+                locale={locale}
+                currentBpm={tempoBpm}
+                disabled={!isDirector}
+                enableShortcut={!showInviteModal && !showStandManager}
+                onTempoDetected={handleTempoChange}
+              />
+            )}
+            <span className="hidden xl:inline text-xs font-semibold text-slate-400 uppercase tracking-wider">
+              {t('tempoLabel')}
             </span>
-            <button
-              type="button"
-              onClick={() => handleTempoChange(Math.min(260, tempoBpm + 5))}
-              disabled={!isDirector}
-              aria-label={t('increaseTempoAria')}
-              className="w-9 h-9 rounded-lg text-slate-400 hover:text-amber-400 hover:bg-slate-900 transition-colors font-bold disabled:opacity-50 cursor-pointer touch-manipulation"
-            >
-              +
-            </button>
+            <div className="flex items-center gap-1 bg-slate-950 border border-slate-800 rounded-xl p-1 min-h-12">
+              <button
+                type="button"
+                onClick={() => handleTempoChange(Math.max(30, tempoBpm - 5))}
+                disabled={!isDirector}
+                aria-label={t('decreaseTempoAria')}
+                className="w-9 h-9 rounded-lg text-slate-400 hover:text-amber-400 hover:bg-slate-900 transition-colors font-bold disabled:opacity-50 cursor-pointer touch-manipulation"
+              >
+                -
+              </button>
+              <span className="w-10 sm:w-12 text-center font-mono text-xs sm:text-sm font-bold text-amber-400">
+                {tempoBpm}
+              </span>
+              <button
+                type="button"
+                onClick={() => handleTempoChange(Math.min(260, tempoBpm + 5))}
+                disabled={!isDirector}
+                aria-label={t('increaseTempoAria')}
+                className="w-9 h-9 rounded-lg text-slate-400 hover:text-amber-400 hover:bg-slate-900 transition-colors font-bold disabled:opacity-50 cursor-pointer touch-manipulation"
+              >
+                +
+              </button>
+            </div>
+            <span className="text-[10px] sm:text-xs text-slate-500">BPM</span>
           </div>
-          <span className="text-[10px] sm:text-xs text-slate-500">BPM</span>
-        </div>
-      </footer>
+        </footer>
       )}
 
       {/* Room Invite QR Modal */}
@@ -2719,11 +2766,10 @@ function SessionContent({ params }: { params?: Promise<{ locale: string; code: s
                             {u.user === 'director' ? t('conductorLabel') : t('musicianShort', { id: (u.userId || '').slice(0, 8) })}
                           </span>
                           <span
-                            className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                              u.user === 'director'
-                                ? 'bg-amber-500/20 text-amber-400 border border-amber-500/30'
-                                : 'bg-slate-800 text-slate-400'
-                            }`}
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${u.user === 'director'
+                              ? 'bg-amber-500/20 text-amber-400 border border-amber-500/30'
+                              : 'bg-slate-800 text-slate-400'
+                              }`}
                           >
                             {u.user === 'director' ? t('roleDirector') : t('roleMusician')}
                           </span>

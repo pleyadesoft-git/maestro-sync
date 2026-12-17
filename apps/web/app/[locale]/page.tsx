@@ -26,6 +26,7 @@ import PWAInstallButton from '../components/PWAInstallButton'
 import PWAUpdateSettingsButton from '../components/PWAUpdateSettingsButton'
 import LanguageSwitcher from '../components/LanguageSwitcher'
 import LiveDemoSection from '../components/demo/LiveDemoSection'
+import VisitorFeedbackSection from '../components/VisitorFeedbackSection'
 
 export default function HomePage({ params }: { params: Promise<{ locale: string }> }) {
   const { locale } = React.use(params)
@@ -201,6 +202,9 @@ export default function HomePage({ params }: { params: Promise<{ locale: string 
           </div>
         )}
       </div>
+
+      {/* Visitor Comments & Feedback Prompt */}
+      <VisitorFeedbackSection locale={locale} defaultEmail={currentUserEmail} />
 
       {/* Interactive Options */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6 max-w-4xl w-full">

@@ -49,18 +49,43 @@ export async function POST(req: NextRequest) {
 
     const stripe = getStripeServerInstance()
 
-    // 1. Obtener o crear cliente en Stripe
+    // 1. Obtener o crear cliente en Stripe (incluyendo suscripciones individuales y de ensambles propios)
     let customerId: string | null = null
     const { data: existingSub } = await supabase
       .from('subscriptions')
       .select('stripe_customer_id')
       .eq('owner_user_id', user.id)
       .not('stripe_customer_id', 'is', null)
+      .order('created_at', { ascending: false })
+      .limit(1)
       .maybeSingle()
 
     if (existingSub?.stripe_customer_id) {
       customerId = existingSub.stripe_customer_id
     } else {
+      const { data: ownedOrgs } = await supabase
+        .from('organizations')
+        .select('id')
+        .eq('owner_user_id', user.id)
+
+      const orgIds = (ownedOrgs ?? []).map((o) => o.id)
+      if (orgIds.length > 0) {
+        const { data: existingOrgSub } = await supabase
+          .from('subscriptions')
+          .select('stripe_customer_id')
+          .in('organization_id', orgIds)
+          .not('stripe_customer_id', 'is', null)
+          .order('created_at', { ascending: false })
+          .limit(1)
+          .maybeSingle()
+
+        if (existingOrgSub?.stripe_customer_id) {
+          customerId = existingOrgSub.stripe_customer_id
+        }
+      }
+    }
+
+    if (!customerId) {
       const customer = await stripe.customers.create({
         email: user.email,
         metadata: {
@@ -69,6 +94,18 @@ export async function POST(req: NextRequest) {
       })
       customerId = customer.id
     }
+
+    // 1.5 Buscar stripe_price_id configurado en public.plans (catálogo de Stripe)
+    const { data: dbPlan } = await supabase
+      .from('plans')
+      .select('stripe_price_id')
+      .eq('code', planConfig.code)
+      .maybeSingle()
+
+    const stripePriceId =
+      dbPlan?.stripe_price_id && dbPlan.stripe_price_id.startsWith('price_')
+        ? dbPlan.stripe_price_id.trim()
+        : null
 
     // 2. Preparar metadatos de ensamble para crear la organización solo al completarse el pago en el webhook
     const orgName = planConfig.ensembleType
@@ -91,13 +128,13 @@ export async function POST(req: NextRequest) {
     const cookieLocale = req.cookies.get('NEXT_LOCALE')?.value
     const locale = cookieLocale === 'en' ? 'en' : 'es'
 
-    // 3. Crear sesión de Stripe Checkout con precio e intervalo estrictamente del planConfig
-    const session = await stripe.checkout.sessions.create({
-      mode: 'subscription',
-      customer: customerId,
-      client_reference_id: user.id,
-      line_items: [
-        {
+    // 3. Crear sesión de Stripe Checkout usando stripe_price_id si existe, o fallback a price_data
+    const lineItem = stripePriceId
+      ? {
+          price: stripePriceId,
+          quantity: 1,
+        }
+      : {
           price_data: {
             currency: 'usd',
             product_data: {
@@ -112,12 +149,18 @@ export async function POST(req: NextRequest) {
             },
             unit_amount: planConfig.priceCents,
             recurring: {
-              interval: planConfig.interval === 'year' ? 'year' : 'month',
+              interval: (planConfig.interval === 'year' ? 'year' : 'month') as 'year' | 'month',
             },
           },
           quantity: 1,
-        },
-      ],
+        }
+
+    const session = await stripe.checkout.sessions.create({
+      mode: 'subscription',
+      customer: customerId,
+      client_reference_id: user.id,
+      allow_promotion_codes: true,
+      line_items: [lineItem],
       subscription_data: {
         metadata: checkoutMetadata,
       },

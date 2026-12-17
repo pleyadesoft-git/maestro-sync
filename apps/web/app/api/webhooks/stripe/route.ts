@@ -31,6 +31,15 @@ function customerIdOf(customer: string | Stripe.Customer | Stripe.DeletedCustome
   return customer?.id ?? null
 }
 
+function extractInvoiceSubscriptionId(invoice: any): string | null {
+  if (typeof invoice?.subscription === 'string') return invoice.subscription
+  if (invoice?.subscription?.id) return invoice.subscription.id
+  const parentSub = invoice?.parent?.subscription_details?.subscription
+  if (typeof parentSub === 'string') return parentSub
+  if (parentSub?.id) return parentSub.id
+  return null
+}
+
 async function syncSubscription(
   supabase: ReturnType<typeof createServiceRoleClient>,
   subscription: Stripe.Subscription,
@@ -40,8 +49,9 @@ async function syncSubscription(
     ensembleType?: string | null
     ensembleName?: string | null
     maxMembers?: number | null
+    allowOrgProvisioning?: boolean
   } = {}
-) {
+): Promise<{ persisted: boolean; created: boolean }> {
   const item = subscription.items?.data?.[0]
   const priceId: string | undefined = item?.price?.id
   const metadata = subscription.metadata ?? {}
@@ -51,23 +61,30 @@ async function syncSubscription(
   let organizationId: string | null =
     (context.organizationId || metadata.organization_id || '').trim() || null
 
-  if (!organizationId) {
-    const { data: existingSub } = await supabase
-      .from('subscriptions')
-      .select('organization_id')
-      .eq('stripe_subscription_id', subscription.id)
-      .maybeSingle()
-    if (existingSub?.organization_id) {
-      organizationId = existingSub.organization_id
-    }
+  const { data: existingSub } = await supabase
+    .from('subscriptions')
+    .select('id, organization_id')
+    .eq('stripe_subscription_id', subscription.id)
+    .maybeSingle()
+
+  const alreadyExists = Boolean(existingSub?.id)
+
+  if (!organizationId && existingSub?.organization_id) {
+    organizationId = existingSub.organization_id
   }
 
-  // Provisionar la organización únicamente cuando el pago/suscripción está activo o en prueba
+  // Provisionar la organización únicamente desde checkout.session.completed (evita race condition
+  // con customer.subscription.created que Stripe dispara casi en simultáneo)
   const ensembleType = context.ensembleType || metadata.ensemble_type || null
   const normalizedStatus = normalizeSubscriptionStatus(subscription.status)
+  if (!organizationId && ensembleType && !context.allowOrgProvisioning) {
+    return { persisted: false, created: false }
+  }
+
   if (
     !organizationId &&
     ensembleType &&
+    context.allowOrgProvisioning &&
     resolvedUserId &&
     (normalizedStatus === 'active' || normalizedStatus === 'trialing')
   ) {
@@ -131,14 +148,14 @@ async function syncSubscription(
     console.warn(
       `[stripe-webhook] No se encontró plan para price=${priceId ?? 'n/a'} / plan_code=${metadata.plan_code ?? 'n/a'}`
     )
-    return false
+    return { persisted: false, created: false }
   }
 
   if (!ownerUserId && !organizationId) {
     console.warn(
       `[stripe-webhook] Suscripción ${subscription.id} sin user_id/organization_id en metadata; no se persiste.`
     )
-    return false
+    return { persisted: false, created: false }
   }
 
   // 2) `current_period_end` vive en el item de suscripción en esta versión de la API
@@ -181,7 +198,7 @@ async function syncSubscription(
     throw new Error(error.message)
   }
 
-  return true
+  return { persisted: true, created: !alreadyExists }
 }
 
 async function notifyAdmin(
@@ -205,11 +222,16 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: 'STRIPE_WEBHOOK_SECRET no configurado' }, { status: 500 })
   }
 
+  const stripe = getStripeServerInstance()
   let event: Stripe.Event
   try {
-    const stripe = getStripeServerInstance()
     event = stripe.webhooks.constructEvent(body, signature, webhookSecret)
+  } catch (err: any) {
+    console.error('[stripe-webhook] Firma inválida:', err?.message)
+    return NextResponse.json({ error: 'invalid_signature' }, { status: 400 })
+  }
 
+  try {
     const supabase = createServiceRoleClient()
 
     switch (event.type) {
@@ -222,14 +244,15 @@ export async function POST(req: Request) {
           const userId =
             session.client_reference_id ?? session.metadata?.user_id ?? null
           const maxMembersRaw = session.metadata?.max_members
-          const persisted = await syncSubscription(supabase, subscription, {
+          const { created } = await syncSubscription(supabase, subscription, {
             userId,
             organizationId: session.metadata?.organization_id ?? null,
             ensembleType: session.metadata?.ensemble_type ?? null,
             ensembleName: session.metadata?.ensemble_name ?? null,
             maxMembers: maxMembersRaw ? Number.parseInt(maxMembersRaw, 10) : undefined,
+            allowOrgProvisioning: true,
           })
-          if (persisted) {
+          if (created) {
             await notifyAdmin(supabase, 'new_subscription', {
               stripe_subscription_id: subscription.id,
               user_id: userId,
@@ -243,8 +266,10 @@ export async function POST(req: Request) {
       case 'customer.subscription.created':
       case 'customer.subscription.updated': {
         const subscription = event.data.object
-        await syncSubscription(supabase, subscription)
-        if (event.type === 'customer.subscription.created') {
+        const { created } = await syncSubscription(supabase, subscription, {
+          allowOrgProvisioning: false,
+        })
+        if (event.type === 'customer.subscription.created' && created) {
           await notifyAdmin(supabase, 'new_subscription', {
             stripe_subscription_id: subscription.id,
             status: subscription.status,
@@ -255,19 +280,32 @@ export async function POST(req: Request) {
 
       case 'customer.subscription.deleted': {
         const subscription = event.data.object
-        await syncSubscription(supabase, subscription)
+        await syncSubscription(supabase, subscription, { allowOrgProvisioning: false })
         await notifyAdmin(supabase, 'cancellation', {
           stripe_subscription_id: subscription.id,
         })
         break
       }
 
+      case 'invoice.payment_failed': {
+        const invoice = event.data.object as any
+        const subscriptionId = extractInvoiceSubscriptionId(invoice)
+        if (subscriptionId) {
+          const subscription = await stripe.subscriptions.retrieve(subscriptionId)
+          await syncSubscription(supabase, subscription, { allowOrgProvisioning: false })
+          await notifyAdmin(supabase, 'payment_failed', {
+            stripe_subscription_id: subscriptionId,
+            invoice_id: invoice.id,
+            amount_due: invoice.amount_due,
+            currency: invoice.currency,
+          })
+        }
+        break
+      }
+
       case 'invoice.upcoming': {
         const invoice = event.data.object as any
-        const subscriptionId =
-          typeof invoice.subscription === 'string'
-            ? invoice.subscription
-            : invoice.subscription?.id
+        const subscriptionId = extractInvoiceSubscriptionId(invoice)
 
         if (subscriptionId) {
           const { data: subRecord } = await (supabase as any)

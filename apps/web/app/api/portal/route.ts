@@ -17,14 +17,43 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: false, error: 'Sesión no válida o expirada.' }, { status: 401 })
     }
 
-    const { data: sub } = await supabase
+    let stripeCustomerId: string | null = null
+
+    const { data: individualSub } = await supabase
       .from('subscriptions')
       .select('stripe_customer_id')
       .eq('owner_user_id', user.id)
       .not('stripe_customer_id', 'is', null)
+      .order('created_at', { ascending: false })
+      .limit(1)
       .maybeSingle()
 
-    if (!sub?.stripe_customer_id) {
+    if (individualSub?.stripe_customer_id) {
+      stripeCustomerId = individualSub.stripe_customer_id
+    } else {
+      const { data: ownedOrgs } = await supabase
+        .from('organizations')
+        .select('id')
+        .eq('owner_user_id', user.id)
+
+      const orgIds = (ownedOrgs ?? []).map((o) => o.id)
+      if (orgIds.length > 0) {
+        const { data: orgSub } = await supabase
+          .from('subscriptions')
+          .select('stripe_customer_id')
+          .in('organization_id', orgIds)
+          .not('stripe_customer_id', 'is', null)
+          .order('created_at', { ascending: false })
+          .limit(1)
+          .maybeSingle()
+
+        if (orgSub?.stripe_customer_id) {
+          stripeCustomerId = orgSub.stripe_customer_id
+        }
+      }
+    }
+
+    if (!stripeCustomerId) {
       return NextResponse.json(
         { ok: false, error: 'No tienes una suscripción activa con portal de facturación.' },
         { status: 404 }
@@ -37,7 +66,7 @@ export async function POST(req: NextRequest) {
     const stripe = getStripeServerInstance()
 
     const portalSession = await stripe.billingPortal.sessions.create({
-      customer: sub.stripe_customer_id,
+      customer: stripeCustomerId,
       return_url: `${origin}/${locale}/library`,
     })
 

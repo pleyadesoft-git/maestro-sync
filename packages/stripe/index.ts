@@ -8,7 +8,6 @@ export function getStripeServerInstance() {
     )
   }
   return new Stripe(secretKey, {
-    apiVersion: '2026-09-30.endive' as any,
     typescript: true,
   })
 }
